@@ -244,7 +244,12 @@ class HospitalFSM:
                     return await self._escalate(
                         ctx, EscalationSignal.his_api_unavailable("No doctors returned for department")
                     )
-                doctors = doctors_result.data.get("doctors", [])
+                raw_doctors = doctors_result.data
+                doctors = (
+                    raw_doctors.get("doctors", [])
+                    if isinstance(raw_doctors, dict)
+                    else raw_doctors
+                )
                 if not doctors:
                     return ctx.evolve(offered_slots=tuple(), state=CallState.SELECT_DEPARTMENT)
                 first_doctor = doctors[0]
@@ -353,6 +358,31 @@ class HospitalFSM:
             confirmed_appointment_id=appointment_id,
             state=CallState.BOOKING_COMPLETE,
         )
+
+    # ------------------------------------------------------------------- #
+    # End of call
+    # ------------------------------------------------------------------- #
+
+    async def end_call(self, ctx: CallContext) -> CallContext:
+        """Caller asked to hang up. Release any slot hold that was never
+        confirmed so it doesn't block the slot until the hold expires."""
+        if ctx.active_hold_id and not ctx.confirmed_appointment_id:
+            try:
+                result = await self._his.release_slot_hold(ctx.active_hold_id)
+                if not result.ok:
+                    logger.warning(
+                        "Session %s: failed to release unconfirmed slot hold on hang-up: %s",
+                        ctx.session_id, result.error_code,
+                    )
+            except HISUnavailableError:
+                # Hold will lapse server-side; never block the hang-up on this.
+                logger.warning(
+                    "Session %s: HIS unavailable while releasing slot hold on hang-up",
+                    ctx.session_id,
+                )
+
+        logger.info("Session %s: caller ended call from state %s", ctx.session_id, ctx.state.value)
+        return ctx.evolve(active_hold_id=None, state=CallState.CALL_ENDED)
 
     # ------------------------------------------------------------------- #
     # Check existing appointment

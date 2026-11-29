@@ -328,7 +328,7 @@ TTS_VOICES: dict[Language, TTSVoiceConfig] = {
     # Shifted to Fish Audio S2.1 Pro 
     Language.ENGLISH: TTSVoiceConfig(
         model="fishaudio/drama-3",
-        voice_id=_optional_env("FISHAUDIO_VOICE_ID_EN", "b347db033a6549378b48d00acb0d06cd"),
+        voice_id=_optional_env("FISHAUDIO_VOICE_ID_EN", "933563129e564b19a115bedd57b7406a"),
         language="en",
         speed=1.0,
     ),

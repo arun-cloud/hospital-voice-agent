@@ -62,13 +62,30 @@ def _normalize_slot(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
 
-    slot_id = raw.get("slot_id") or raw.get("slotId") or raw.get("id")
+    # Backend marks past / already-booked slots with isAvailable=false.
+    available = raw.get("isAvailable", raw.get("is_available", True))
+    if available is False:
+        return None
+
+    doctor_id = raw.get("doctor_id") or raw.get("doctorId")
+
     start_time = (
         raw.get("start_time")
         or raw.get("startTime")
         or raw.get("appointmentDate")
         or raw.get("dateTime")
     )
+    # C# AppointmentSlot serializes as {date: "2026-11-30T00:00:00", startTime: "09:15:00"};
+    # combine them into one ISO datetime.
+    slot_date = raw.get("date")
+    if slot_date and start_time and "T" not in str(start_time):
+        start_time = f"{str(slot_date)[:10]}T{str(start_time)[:5]}"
+
+    slot_id = raw.get("slot_id") or raw.get("slotId") or raw.get("id")
+    if not slot_id and doctor_id is not None and start_time:
+        # Backend slots have no ID; doctor + start datetime uniquely identifies one.
+        slot_id = f"{doctor_id}-{start_time}"
+
     if not slot_id or not start_time:
         return None
 
@@ -78,7 +95,6 @@ def _normalize_slot(raw: Any) -> dict[str, Any] | None:
         "location": str(raw.get("location") or raw.get("clinicName") or ""),
     }
 
-    doctor_id = raw.get("doctor_id") or raw.get("doctorId")
     if doctor_id is not None:
         normalized["doctor_id"] = str(doctor_id)
 
@@ -314,6 +330,10 @@ class HISClient:
         slots = [
             slot for item in raw_items if (slot := _normalize_slot(item)) is not None
         ]
+        logger.info(
+            "Slot search for %s: %d returned, %d available",
+            appointment_date, len(raw_items), len(slots),
+        )
         result.data = {
             "slots": slots,
             "count": len(slots),

@@ -48,6 +48,7 @@ from livekit.agents import (
     room_io,
     function_tool,
 )
+from livekit.agents.beta.tools import EndCallTool
 from livekit.plugins import deepgram, cartesia, silero, openai as lk_openai,fishaudio , noise_cancellation  
 
 from config import (
@@ -159,7 +160,27 @@ class HospitalAgent(Agent):
             hospital_name=HOSPITAL_NAME,
             patient_status="verified" if self.state.ctx.is_verified else "not yet verified",
         )
-        super().__init__(instructions=instructions)
+        super().__init__(
+            instructions=instructions,
+            tools=[
+                EndCallTool(
+                    extra_description=(
+                        "Before calling, make sure any booking, reschedule or "
+                        "cancellation the caller wanted is finished or they "
+                        "explicitly said they no longer want it."
+                    ),
+                    end_instructions=(
+                        "Say a short goodbye to the caller in their selected language."
+                    ),
+                    # Don't let the model hang up during the greeting.
+                    ignore_on_enter=True,
+                    on_tool_called=self._on_end_call,
+                )
+            ],
+        )
+
+    async def _on_end_call(self, _ev: Any) -> None:
+        self.state._set(await self.state.fsm.end_call(self.state.ctx))
 
 
 
@@ -345,8 +366,18 @@ class HospitalAgent(Agent):
         result = await self.state.his_client.list_departments()
         if not result.ok:
             return "Could not retrieve the department list right now. Offer to transfer to a receptionist."
-        depts = result.data or []
-        return "; ".join(f"{d['department_id']}:{d['name']}" for d in depts) or "No departments returned."
+        raw = result.data or []
+        depts = raw.get("departments", []) if isinstance(raw, dict) else raw
+        entries = []
+        for d in depts if isinstance(depts, list) else []:
+            if not isinstance(d, dict):
+                continue
+            dept_id = d.get("department_id")
+            dept_name = d.get("department_name") or d.get("name")
+            if dept_id and dept_name:
+                entries.append(f"{dept_id}:{dept_name}")
+        logger.info("Department list retrieved: %d entries", len(entries))
+        return "; ".join(entries) or "No departments returned."
 
     @function_tool()
     async def select_department_tool(
