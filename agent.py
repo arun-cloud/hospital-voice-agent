@@ -39,6 +39,7 @@ truststore.inject_into_ssl()
 from livekit import agents 
 from livekit.agents import (
     Agent,
+    AgentServer,
     AgentSession,
     JobContext,
     RoomInputOptions,
@@ -119,6 +120,7 @@ async def dispatch_notification(mobile: str, message: str) -> bool:
         logger.exception("Notification dispatch failed for a completed HIS transaction.")
         return False
 
+server = AgentServer()
 
 # --------------------------------------------------------------------------- #
 # Session wrapper: holds the immutable CallContext + FSM + collaborators for
@@ -702,7 +704,7 @@ class HospitalAgent(Agent):
 # --------------------------------------------------------------------------- #
 # LiveKit entrypoint
 # --------------------------------------------------------------------------- #
-
+@server.rtc_session(agent_name="hospital-voice-agent")
 async def entrypoint(job_ctx: JobContext) -> None:
     await job_ctx.connect()
 
@@ -846,7 +848,8 @@ async def entrypoint(job_ctx: JobContext) -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    cli.run_app(WorkerOptions(
-        entrypoint_fnc=entrypoint,
-        agent_name="hospital-voice-agent"
-        ))
+    # cli.run_app(WorkerOptions(
+    #     entrypoint_fnc=entrypoint,
+    #     agent_name="hospital-voice-agent"
+    #     ))
+    cli.run_app(server)
