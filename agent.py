@@ -50,7 +50,7 @@ from livekit.agents import (
     function_tool,
 )
 from livekit.agents.beta.tools import EndCallTool
-from livekit.plugins import deepgram, cartesia, silero, openai as lk_openai,fishaudio , noise_cancellation  
+from livekit.plugins import deepgram, silero, openai as lk_openai,fishaudio , noise_cancellation  
 
 from config import (
     CallIntent,
@@ -201,7 +201,7 @@ class HospitalAgent(Agent):
 
         Args:
             language: The requested language.
-                Supported values are English, Arabic, Malayalam, or Tamil.
+                Supported values are English or Arabic.
         """
 
         selected_language = handle_language_selection(language)
@@ -209,7 +209,7 @@ class HospitalAgent(Agent):
         if selected_language is None:
             return (
                 "Unsupported language. Ask the caller to choose "
-                "English, Arabic, Malayalam, or Tamil."
+                "English or Arabic."
             )
 
         # Update FSM
@@ -762,28 +762,15 @@ async def entrypoint(job_ctx: JobContext) -> None:
     def create_tts_engine(lang: Language) :
         cfg = TTS_VOICES[lang]
 
-        # Use Fish Audio Plugin for English & Saudi Arabic
-        if cfg.model.startswith("fishaudio/"):
-            model_name = cfg.model.split("/", 1)[1]  # Extracts "drama-3" or "s2.1-pro"
-            return fishaudio.TTS(
-                model=model_name,
-                voice_id=cfg.voice_id,
-                speed=float(cfg.speed),
-                latency_mode="balanced",
-            )
-
-        # Fallback to Cartesia Plugin for Malayalam & Tamil
-        return cartesia.TTS(
+        # Fish Audio for English & Saudi Arabic
+        model_name = cfg.model.split("/", 1)[1]  # Extracts "drama-3" or "s2.1-pro"
+        return fishaudio.TTS(
             model=model_name,
-            voice=cfg.voice_id,
-            language=cfg.language,
+            voice_id=cfg.voice_id,
+            speed=float(cfg.speed),
+            latency_mode="balanced",
         )
 
-
-    # tts_engine = cartesia.TTS(
-    #     voice=TTS_VOICES[initial_language].voice_id,
-    #     language=TTS_VOICES[initial_language].language,
-    # )
 
     # Initialize at call start
     tts_engine = create_tts_engine(initial_language)
@@ -829,7 +816,7 @@ async def entrypoint(job_ctx: JobContext) -> None:
                 f"Welcome the caller to {HOSPITAL_NAME}. "
                 "Do not ask about appointments yet. "
                 "Ask the caller to choose their preferred language: "
-                "English, Arabic, Malayalam, or Tamil."
+                "English or Arabic. "
                 "When the caller chooses a language, you MUST call "
                 "select_language_tool before continuing the conversation."
             )
