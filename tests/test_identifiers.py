@@ -1,0 +1,59 @@
+from identifiers import (
+    IdType, luhn_valid, mask_digits, mask_id, normalize_digits, normalize_saudi_mobile,
+    parse_dob, validate_saudi_id,
+)
+from fakes import make_valid_id
+
+
+def test_arabic_indic_digits_are_normalized():
+    assert normalize_digits("١٠٥ ١٢٣-٤٥٦٧") == "1051234567"
+
+
+def test_national_id_and_iqama_require_luhn():
+    nid = make_valid_id("1")
+    iqama = make_valid_id("2")
+    assert validate_saudi_id(nid).id_type == IdType.NATIONAL_ID
+    assert validate_saudi_id(iqama).id_type == IdType.IQAMA
+    broken = nid[:-1] + str((int(nid[-1]) + 1) % 10)
+    result = validate_saudi_id(broken)
+    assert not result.ok and result.error == "checksum"
+
+
+def test_arabic_digits_id_validates():
+    nid = make_valid_id("1")
+    arabic = nid.translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩"))
+    assert validate_saudi_id(arabic).ok
+
+
+def test_border_number_has_no_checksum():
+    assert validate_saudi_id("3000000001").id_type == IdType.BORDER_NUMBER
+    assert validate_saudi_id("4123456789").ok
+
+
+def test_bad_length_and_prefix():
+    assert validate_saudi_id("12345").error == "length"
+    assert validate_saudi_id("5123456789").error == "prefix"
+
+
+def test_luhn_reference_value():
+    assert luhn_valid("79927398713")
+    assert not luhn_valid("79927398710")
+
+
+def test_mobile_normalization():
+    assert normalize_saudi_mobile("+966 55 123 4567") == "0551234567"
+    assert normalize_saudi_mobile("٠٥٥١٢٣٤٥٦٧") == "0551234567"
+    assert normalize_saudi_mobile("0123456789") is None
+
+
+def test_masking():
+    assert mask_id("1051234540") == "105*****40"
+    masked = mask_digits("my id is 1051234540 and code 4821")
+    assert "1051234540" not in masked and "4821" not in masked
+
+
+def test_dob_parsing():
+    assert parse_dob("1990-04-12").isoformat() == "1990-04-12"
+    assert parse_dob("12/04/1990").isoformat() == "1990-04-12"
+    assert parse_dob("2999-01-01") is None
+    assert parse_dob("yesterday") is None

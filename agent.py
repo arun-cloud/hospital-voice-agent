@@ -1,42 +1,42 @@
 """
 agent.py
 --------
-LiveKit Agents entrypoint for the Hospital Appointment Voice AI.
+LiveKit Agents entrypoint for the hospital appointment voice agent.
 
-Pipeline: Silero VAD -> Deepgram Nova-3 STT (bilingual) -> Claude 3.5 Sonnet
-(function-calling) -> Cartesia Sonic 3.5 TTS.
+Pipeline: Silero VAD + BVC noise cancellation -> Deepgram Nova-3 STT
+(ar-SA / en medical) -> OpenAI gpt-4o-mini (function tools) -> Fish Audio
+TTS (Arabic / English voices).
 
-Each LiveKit job (one call session) runs this entrypoint in its own worker
-process, giving us the "1 isolated OS process per call session" isolation
-required for HIPAA-adjacent zero cross-session data leakage.
+Who decides what:
+  - state_machine.HospitalFSM owns every transition. Each LLM tool below is a
+    thin extractor: it passes what the caller said to `fsm.handle_turn`, and
+    the FSM validates it, calls the gateway and picks the next state.
+  - After every turn the agent swaps its instructions to the new CURRENT
+    STEP and exposes only the tools that step allows, so the model cannot
+    jump ahead (e.g. book before identity is verified).
+  - Guards that must not depend on the model run here in code: the
+    emergency keyword check on every final transcript, DTMF keypad input,
+    and releasing slot holds when the room shuts down.
 
-Tool design: every FSM transition that requires reading back structured
-data to the LLM (slots, appointment details, verification results) is
-exposed as a `function_tool`. The LLM is never allowed to call the
-HIS-mutating tools (`book_appointment`, `cancel_appointment_tool`,
-`confirm_reschedule_tool`) without the FSM having first recorded a verbal
-confirmation flag — enforced by checking `ctx.state` before executing.
+Each LiveKit job (one call) runs in its own worker process; CallContext
+lives only in that process's memory.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import uuid
 from typing import Any, Optional
+
 from dotenv import load_dotenv
 
-
-# load dotenv here
 load_dotenv()
 
 import truststore
 
 truststore.inject_into_ssl()
 
-
-from livekit import agents 
+from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentServer,
@@ -44,799 +44,445 @@ from livekit.agents import (
     JobContext,
     RoomInputOptions,
     RunContext,
-    WorkerOptions,
     cli,
-    room_io,
     function_tool,
 )
-from livekit.agents.beta.tools import EndCallTool
-from livekit.plugins import deepgram, silero, openai as lk_openai,fishaudio , noise_cancellation  
+from livekit.plugins import deepgram, fishaudio, noise_cancellation, openai as lk_openai, silero
 
 from config import (
-    CallIntent,
-    CallState,
-    DoctorSelectionMode,
+    BILINGUAL_GREETING,
+    GREETING_INSTRUCTIONS,
+    GREETING_STT_LANGUAGE,
     HOSPITAL_NAME,
-    Language,
-    LIMITS,
     LLM_SETTINGS,
     STT_KEYTERMS_AR,
     STT_KEYTERMS_EN,
     SYSTEM_PROMPTS,
     TTS_VOICES,
     VAD_SETTINGS,
-    load_notification_config,
-    LANGUAGE_ALIASES
+    CallState,
+    Language,
 )
 from escalation import EscalationEngine
 from his_client import HISClient
-from state_machine import CallContext, HospitalFSM, new_call_context
+from state_machine import (
+    CallContext,
+    HospitalFSM,
+    TurnResult,
+    allowed_actions,
+    new_call_context,
+)
 
 logger = logging.getLogger("agent")
 
-MOBILE_RE = re.compile(r"^(?:\+?966|0)?5\d{8}$")  # Saudi mobile format
-
-
-# --------------------------------------------------------------------------- #
-# Language selection
-# --------------------------------------------------------------------------- #
-
-def handle_language_selection(user_text: str) -> Language | None:
-    normalized = user_text.strip().lower()
-
-    for phrase, language in LANGUAGE_ALIASES.items():
-        if phrase.lower() in normalized:
-            return language
-
-    return None
-
-
-# --------------------------------------------------------------------------- #
-# Notification dispatch (SMS / WhatsApp)
-# --------------------------------------------------------------------------- #
-
-async def dispatch_notification(mobile: str, message: str) -> bool:
-    """Best-effort SMS/WhatsApp dispatch. Failure here must never fail the
-    underlying booking/cancel/reschedule operation that already succeeded
-    in the HIS — we log and move on, informing the caller verbally instead."""
-    import httpx
-
-    try:
-        cfg = load_notification_config()
-    except RuntimeError:
-        logger.error("Notification config missing; skipping SMS dispatch (booking still valid).")
-        return False
-
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(
-                f"{cfg.api_base_url}/messages",
-                headers={"Authorization": f"Bearer {cfg.api_key}"},
-                json={"to": mobile, "from": cfg.sender_id, "body": message},
-            )
-            resp.raise_for_status()
-        return True
-    except Exception:
-        logger.exception("Notification dispatch failed for a completed HIS transaction.")
-        return False
-
 server = AgentServer()
 
+
 # --------------------------------------------------------------------------- #
-# Session wrapper: holds the immutable CallContext + FSM + collaborators for
-# one call, and exposes tool methods bound to `self` for the Agent class.
+# Per-call session state
 # --------------------------------------------------------------------------- #
 
 class HospitalCallSession:
-    def __init__(self, his_client: HISClient):
+    """Holds the immutable CallContext, the FSM and the DTMF buffer for one
+    call. All turns go through `lock` so a tool call, a DTMF entry and the
+    emergency guard can never interleave."""
+
+    def __init__(self, his_client: Any, caller_number: Optional[str] = None):
         self.his_client = his_client
         self.escalation_engine = EscalationEngine()
         self.fsm = HospitalFSM(his_client, self.escalation_engine)
-        self.ctx: CallContext = new_call_context()
+        self.ctx: CallContext = new_call_context(caller_number=caller_number)
+        self.lock = asyncio.Lock()
+        self.dtmf_buffer = ""
 
-    def _set(self, new_ctx: CallContext) -> None:
-        self.ctx = new_ctx
-        if new_ctx.is_escalated:
-            logger.warning(
-                "Session %s escalated: %s", new_ctx.session_id, new_ctx.escalation_reason
-            )
 
-    async def guard_emergency(self, transcript: str) -> bool:
-        """Call at the top of every tool/turn. Returns True if an emergency
-        was detected and the session is now escalated."""
-        escalated = await self.fsm.check_emergency_and_escalate(self.ctx, transcript)
-        if escalated is not None:
-            self._set(escalated)
-            return True
-        return False
+def build_instructions(fsm: HospitalFSM, ctx: CallContext) -> str:
+    if ctx.language is None:
+        base = GREETING_INSTRUCTIONS.format(hospital_name=HOSPITAL_NAME)
+    else:
+        base = SYSTEM_PROMPTS[ctx.language].format(hospital_name=HOSPITAL_NAME)
+    return f"{base}\n\n{fsm.describe(ctx)}"
 
 
 # --------------------------------------------------------------------------- #
-# Agent definition: tools exposed to the LLM
+# Agent: one tool per FSM action
 # --------------------------------------------------------------------------- #
 
 class HospitalAgent(Agent):
-    def __init__(self, session_state: HospitalCallSession, language: Language):
-        self.state = session_state
-        instructions = SYSTEM_PROMPTS[language].format(
-            hospital_name=HOSPITAL_NAME,
-            patient_status="verified" if self.state.ctx.is_verified else "not yet verified",
-        )
-        super().__init__(
-            instructions=instructions,
-            tools=[
-                EndCallTool(
-                    extra_description=(
-                        "Before calling, make sure any booking, reschedule or "
-                        "cancellation the caller wanted is finished or they "
-                        "explicitly said they no longer want it."
-                    ),
-                    end_instructions=(
-                        "Say a short goodbye to the caller in their selected language."
-                    ),
-                    # Don't let the model hang up during the greeting.
-                    ignore_on_enter=True,
-                    on_tool_called=self._on_end_call,
-                )
-            ],
-        )
+    def __init__(self, call: HospitalCallSession):
+        self.call = call
+        super().__init__(instructions=build_instructions(call.fsm, call.ctx))
+        self._all_tools = {tool.info.name: tool for tool in self.tools}
+        self._ending = False
 
-    async def _on_end_call(self, _ev: Any) -> None:
-        self.state._set(await self.state.fsm.end_call(self.state.ctx))
-
-
-
-          # -------------------------------------------------------------------
-    # Language selection
-    # -------------------------------------------------------------------
-
-    @function_tool()
-    async def select_language_tool(
-        self,
-        run_ctx: RunContext,
-        language: str,
-    ) -> str:
-        """
-        Select the caller's preferred language.
-
-        Args:
-            language: The requested language.
-                Supported values are English or Arabic.
-        """
-
-        selected_language = handle_language_selection(language)
-
-        if selected_language is None:
-            return (
-                "Unsupported language. Ask the caller to choose "
-                "English or Arabic."
-            )
-
-        # Update FSM
-        self.state._set(
-            self.state.fsm.set_language(
-                self.state.ctx,
-                selected_language,
-            )
-        )
-
-        # ------------------------------------------------------------
-        # Update STT
-        # ------------------------------------------------------------
-
-        if self.session.stt is not None:
-
-            if selected_language == Language.ENGLISH:
-                self.session.stt.update_options(
-                    model="nova-3-medical",
-                    language="en",
-                    keyterm=STT_KEYTERMS_EN,
-                )
-
-            elif selected_language == Language.ARABIC:
-                self.session.stt.update_options(
-                    model="nova-3",
-                    language="ar-SA",
-                    keyterm=STT_KEYTERMS_AR,
-                )
-
-        # Change TTS voice/language
-        voice_config = TTS_VOICES[selected_language]
-
-        if isinstance(self.session.tts, fishaudio.TTS):
-            # Fish Audio voices are language-specific; no separate language option.
-            self.session.tts.update_options(voice_id=voice_config.voice_id)
-        elif self.session.tts is not None:
-            self.session.tts.update_options(
-                language=voice_config.language,
-                voice=voice_config.voice_id,
-            )
-
-        # Change agent/system prompt
-        await self.update_instructions(
-            SYSTEM_PROMPTS[selected_language].format(
-                hospital_name=HOSPITAL_NAME,
-                patient_status=(
-                    "verified"
-                    if self.state.ctx.is_verified
-                    else "not yet verified"
-                ),
-            )
-        )
-
-        logger.info(
-            "Session %s language changed to %s",
-            self.state.ctx.session_id,
-            selected_language.value,
-        )
-
-        return (
-            f"Language changed to {selected_language.name}. "
-            "Ask the caller in the selected language what they would "
-            "like help with. Do not request the mobile number until "
-            "their intent has been identified and set_call_intent has "
-            "been called.")
+    async def on_enter(self) -> None:
+        await self._sync_tools()
 
     # ------------------------------------------------------------------- #
-    # Identity & verification
+    # Plumbing
     # ------------------------------------------------------------------- #
 
-    @function_tool()
-    async def set_call_intent(self, run_ctx: RunContext, intent: str) -> str:
-        """Record what the caller wants to do.
+    async def act(self, action: str, **args: Any) -> str:
+        """Run one FSM turn and apply its effects. Returns the instruction
+        the model should follow for its reply."""
+        async with self.call.lock:
+            result = await self.call.fsm.handle_turn(self.call.ctx, action, **args)
+            await self.apply(result)
+            return result.say
 
-        Args:
-            intent: One of 'book_new_appointment', 'check_appointment',
-                'reschedule_appointment', 'cancel_appointment',
-                'new_patient_registration'.
-        """
+    async def apply(self, result: TurnResult) -> None:
+        old = self.call.ctx
+        new = result.ctx
+        self.call.ctx = new
+        if old.language != new.language and new.language is not None:
+            self._switch_language(new.language)
+        if old.state != new.state or old.language != new.language or result.accepted:
+            await self.update_instructions(build_instructions(self.call.fsm, new))
+            await self._sync_tools()
+        if new.is_terminal and not old.is_terminal:
+            self._on_terminal(new)
+
+    async def _sync_tools(self) -> None:
+        names = allowed_actions(self.call.ctx.state)
+        await self.update_tools([tool for name, tool in self._all_tools.items() if name in names])
+
+    def _switch_language(self, language: Language) -> None:
+        """Lock STT and TTS to the caller's language for the rest of the call."""
         try:
-            parsed = CallIntent(intent)
-        except ValueError:
-            return f"Invalid intent '{intent}'. Ask the caller to clarify what they need."
-        self.state._set(self.state.fsm.set_intent(self.state.ctx, parsed))
-        if self.state.ctx.state == CallState.COLLECT_MOBILE:
-            return (
-                f"Intent set to {parsed.value}. Ask the caller for their mobile number. "
-                "After they give it, ask for their national ID or Iqama number. "
-                "Only call verify_patient_identity once you have both."
-            )
-        return f"Intent set to {parsed.value}. Proceed to the next required step."
+            session = self.session
+        except RuntimeError:  # not attached to a running session (tests)
+            return
+        stt = session.stt
+        if isinstance(stt, deepgram.STT):
+            if language == Language.ARABIC:
+                stt.update_options(model="nova-3", language="ar-SA", keyterm=STT_KEYTERMS_AR)
+            else:
+                stt.update_options(model="nova-3-medical", language="en", keyterm=STT_KEYTERMS_EN)
+        tts = session.tts
+        if isinstance(tts, fishaudio.TTS):
+            tts.update_options(voice_id=TTS_VOICES[language].voice_id)
+        logger.info("Session %s: language locked to %s", self.call.ctx.session_id, language.value)
+
+    def _on_terminal(self, ctx: CallContext) -> None:
+        logger.info("Session %s: terminal state %s", ctx.session_id, ctx.state.value)
+        if ctx.state in (CallState.END_CALL, CallState.EMERGENCY_ESCALATION):
+            # Hang up once the goodbye / 997 advice has been spoken.
+            self._ending = True
+        # HUMAN_RECEPTION_HANDOFF: EscalationEngine has already invoked the
+        # transfer sink (SIP REFER once telephony is wired); the agent stays
+        # on the line with no tools and only tells the caller they are being
+        # transferred.
+
+    # ------------------------------------------------------------------- #
+    # Tools (the LLM extracts; the FSM decides)
+    # ------------------------------------------------------------------- #
 
     @function_tool()
-    async def verify_patient_identity(
-        self, run_ctx: RunContext, mobile_number: str, national_id: str
+    async def select_language_and_intent(
+        self, run_ctx: RunContext, language: str, intent: Optional[str] = None
     ) -> str:
-        """Verify a registered patient against the HIS using BOTH their mobile
-        number and their national ID / Iqama number.
-
-        Do NOT call this tool until the caller has spoken both values. Ask for
-        the mobile number first, then ask for the national ID / Iqama number
-        as a separate question, then call this tool with both.
+        """Record the caller's language and, if they said it, what they want.
 
         Args:
-            mobile_number: Caller's mobile number, digits only or with +966/0 prefix.
-            national_id: Caller's national ID or Iqama number, exactly as spoken
-                by the caller. Never guess or leave this empty.
+            language: "ar" for Arabic or "en" for English (the language the caller chose or is speaking).
+            intent: "book", "reschedule" or "cancel" if the caller said what they want; otherwise omit.
         """
-        if await self.state.guard_emergency(mobile_number):
-            return "EMERGENCY DETECTED. Escalating to a human receptionist immediately."
-
-        cleaned = re.sub(r"[\s\-()]", "", mobile_number)
-        if not MOBILE_RE.match(cleaned):
-            return (
-                "That doesn't look like a valid Saudi mobile number. "
-                "Ask the caller to repeat their 10-digit mobile number."
-            )
-
-        cleaned_national_id = re.sub(r"\D", "", national_id or "")
-        if not cleaned_national_id:
-            logger.info(
-                "Verification deferred: national ID not yet collected. state=%s",
-                self.state.ctx.state.value,
-            )
-            return (
-                "National ID not collected yet. Do not verify yet. Ask the caller "
-                "for their national ID or Iqama number, then call "
-                "verify_patient_identity again with both values."
-            )
-
-        logger.info("Starting patient verification. state=%s", self.state.ctx.state.value)
-        logger.info("Verifying patient: mobile_number=%s, national_id=%s", cleaned, cleaned_national_id)
-
-        new_ctx = await self.state.fsm.verify_patient(self.state.ctx, cleaned, cleaned_national_id)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "Verification failed twice. Escalating to a human receptionist now."
-        if not new_ctx.is_verified:
-            return (
-                f"No matching patient record found (attempt "
-                f"{new_ctx.verification_attempts}/{LIMITS.max_verification_attempts}). "
-                "Ask the caller to double-check their mobile number and national ID, "
-                "or offer new patient registration."
-            )
-        return f"Patient verified: {new_ctx.patient_name}. Proceed with the requested flow."
-
-    # ------------------------------------------------------------------- #
-    # Booking flow
-    # ------------------------------------------------------------------- #
+        return await self.act("select_language_and_intent", language=language, intent=intent)
 
     @function_tool()
-    async def list_departments_tool(self, run_ctx: RunContext) -> str:
-        """List hospital departments available for booking."""
-        result = await self.state.his_client.list_departments()
-        if not result.ok:
-            return "Could not retrieve the department list right now. Offer to transfer to a receptionist."
-        raw = result.data or []
-        depts = raw.get("departments", []) if isinstance(raw, dict) else raw
-        entries = []
-        for d in depts if isinstance(depts, list) else []:
-            if not isinstance(d, dict):
-                continue
-            dept_id = d.get("department_id")
-            dept_name = d.get("department_name") or d.get("name")
-            if dept_id and dept_name:
-                entries.append(f"{dept_id}:{dept_name}")
-        logger.info("Department list retrieved: %d entries", len(entries))
-        return "; ".join(entries) or "No departments returned."
-
-    @function_tool()
-    async def select_department_tool(
-        self, run_ctx: RunContext, department_id: str, department_name: str
-    ) -> str:
-        """Record the caller's chosen department.
+    async def submit_identifier(self, run_ctx: RunContext, id_number: str) -> str:
+        """Submit the 10-digit National ID, Iqama or Border number the caller said.
 
         Args:
-            department_id: The department's internal ID from list_departments_tool.
-            department_name: Human-readable department name to read back to the caller.
+            id_number: The digits exactly as spoken (Arabic or Western digits are both fine).
         """
-        new_ctx = await self.state.fsm.select_department(
-            self.state.ctx, department_id, department_name
-        )
-        self.state._set(new_ctx)
-        return f"Department set to {department_name}. Now ask how they'd like to pick a doctor."
+        return await self.act("submit_identifier", id_number=id_number)
 
     @function_tool()
-    async def select_doctor_tool(
-        self,
-        run_ctx: RunContext,
-        selection_mode: str,
-        specific_doctor_id: Optional[str] = None,
-        specific_doctor_name: Optional[str] = None,
-    ) -> str:
-        """Choose a doctor for the appointment.
+    async def verify_dob(self, run_ctx: RunContext, date_of_birth: str) -> str:
+        """Submit the caller's date of birth for identity verification.
 
         Args:
-            selection_mode: One of 'earliest_available', 'previous_doctor', 'specific_doctor'.
-            specific_doctor_id: Required if selection_mode is 'specific_doctor'.
-            specific_doctor_name: Required if selection_mode is 'specific_doctor'.
+            date_of_birth: Gregorian date as YYYY-MM-DD.
         """
-        try:
-            mode = DoctorSelectionMode(selection_mode)
-        except ValueError:
-            return f"Invalid selection_mode '{selection_mode}'."
-
-        new_ctx = await self.state.fsm.select_doctor(
-            self.state.ctx,
-            mode,
-            specific_doctor_id=specific_doctor_id,
-            specific_doctor_name=specific_doctor_name,
-        )
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "HIS API unavailable. Escalating to a human receptionist now."
-        if mode == DoctorSelectionMode.PREVIOUS_DOCTOR and not new_ctx.doctor_id:
-            return "No previous doctor on record for this department. Ask if they'd like the earliest available doctor instead."
-        return f"Doctor set to {new_ctx.doctor_name or '(earliest available, TBD at search)'}. Now search for slots."
+        return await self.act("verify_dob", date_of_birth=date_of_birth)
 
     @function_tool()
-    async def search_slots_tool(self, run_ctx: RunContext) -> str:
-        """Search for the next available appointment slots with the selected doctor."""
-        new_ctx = await self.state.fsm.search_slots(self.state.ctx)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "HIS API unavailable. Escalating to a human receptionist now."
-        if not new_ctx.offered_slots:
-            return "No open slots found. Tell the caller and offer to try a different doctor or department."
-
-        lines = []
-        for i, s in enumerate(new_ctx.offered_slots[:3]):
-            clean_name = (s.doctor_name or "").removeprefix("Dr.").removeprefix("Dr").strip()
-            doctor_label = f"Dr. {clean_name}" if clean_name else "the doctor"
-            lines.append(
-                f"{i+1}) slot_id={s.slot_id} | {doctor_label} | {s.start_time} | {s.location}"
-            )
-        return "Offer these slots (max 3), spoken naturally as day/date/time:\n" + "\n".join(lines)
-
-    @function_tool()
-    async def hold_slot_tool(self, run_ctx: RunContext, slot_id: str) -> str:
-        """Place a temporary hold on the caller's chosen slot while they confirm verbally.
+    async def submit_pdpl_consent(self, run_ctx: RunContext, consented: bool) -> str:
+        """Record whether the caller consents to creating a medical file (PDPL).
 
         Args:
-            slot_id: The slot_id the caller selected from search_slots_tool results.
+            consented: True only if the caller clearly agreed.
         """
-        new_ctx = await self.state.fsm.hold_selected_slot(self.state.ctx, slot_id)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "HIS API unavailable. Escalating to a human receptionist now."
-        if new_ctx.state == CallState.SEARCH_SLOTS:
-            return "That slot was just taken. Apologize and search again."
-
-        s = new_ctx.selected_slot
-        return (
-            f"Slot held for {LIMITS.slot_hold_duration_seconds} seconds. "
-            f"Read back to the caller: Dr. {s.doctor_name}, {s.department}, {s.start_time}, "
-            f"{s.location}. Ask for explicit confirmation before calling confirm_booking_tool."
-        )
+        return await self.act("submit_pdpl_consent", consented=consented)
 
     @function_tool()
-    async def confirm_booking_tool(self, run_ctx: RunContext, caller_confirmed: bool) -> str:
-        """Finalize or cancel the held booking based on the caller's explicit verbal confirmation.
-
-        Args:
-            caller_confirmed: True only if the caller explicitly said yes/confirm/correct.
-        """
-        new_ctx = await self.state.fsm.confirm_booking(self.state.ctx, caller_confirmed)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "HIS API unavailable while booking. Escalating to a human receptionist now."
-        if not caller_confirmed:
-            return "Booking not confirmed. Return to slot search."
-        if new_ctx.state != CallState.BOOKING_COMPLETE:
-            return "Booking failed (slot no longer available). Search for new slots and inform the caller."
-
-        message = (
-            f"Your appointment with Dr. {new_ctx.selected_slot.doctor_name} on "
-            f"{new_ctx.selected_slot.start_time} is confirmed. Confirmation ID: "
-            f"{new_ctx.confirmed_appointment_id}."
-        )
-        sms_sent = await dispatch_notification(new_ctx.mobile, message)
-        suffix = "" if sms_sent else " (SMS dispatch failed — mention this to the caller and read the details aloud instead.)"
-        return f"Booking confirmed: appointment_id={new_ctx.confirmed_appointment_id}.{suffix} Tell the caller it's booked."
-
-    # ------------------------------------------------------------------- #
-    # Check appointment
-    # ------------------------------------------------------------------- #
-
-    @function_tool()
-    async def retrieve_appointments_tool(self, run_ctx: RunContext) -> str:
-        """Fetch the verified patient's upcoming appointments."""
-        new_ctx = await self.state.fsm.retrieve_appointments(self.state.ctx)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "HIS API unavailable. Escalating to a human receptionist now."
-        if not new_ctx.upcoming_appointments:
-            return "No upcoming appointments found. Inform the caller."
-
-        lines = [
-            f"{a.get('appointment_id')}: Dr. {a.get('doctor_name')} ({a.get('department')}) "
-            f"on {a.get('start_time')} at {a.get('location')}"
-            for a in new_ctx.upcoming_appointments
-        ]
-        return "Upcoming appointments (nearest first):\n" + "\n".join(lines)
-
-    # ------------------------------------------------------------------- #
-    # Reschedule / cancel (Release 2)
-    # ------------------------------------------------------------------- #
-
-    @function_tool()
-    async def select_appointment_to_modify_tool(
-        self, run_ctx: RunContext, appointment_id: str
-    ) -> str:
-        """Select which existing appointment the caller wants to reschedule or cancel.
-
-        Args:
-            appointment_id: appointment_id from retrieve_appointments_tool results.
-        """
-        new_ctx = await self.state.fsm.select_appointment_to_modify(
-            self.state.ctx, appointment_id
-        )
-        self.state._set(new_ctx)
-        if new_ctx.intent == CallIntent.RESCHEDULE_APPOINTMENT:
-            return "Now search for new slots for this appointment's doctor."
-        return "Now read back the appointment details and ask for explicit cancellation confirmation."
-
-    @function_tool()
-    async def confirm_reschedule_tool(
-        self, run_ctx: RunContext, new_slot_id: str, caller_confirmed: bool
-    ) -> str:
-        """Finalize or abandon a reschedule based on explicit caller confirmation.
-
-        Args:
-            new_slot_id: The new slot_id the caller selected.
-            caller_confirmed: True only if the caller explicitly confirmed.
-        """
-        new_ctx = await self.state.fsm.confirm_reschedule(
-            self.state.ctx, new_slot_id, caller_confirmed
-        )
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "HIS API unavailable while rescheduling. Escalating to a human receptionist now."
-        if not caller_confirmed:
-            return "Reschedule not confirmed. Search for a different slot."
-        if new_ctx.state != CallState.BOOKING_COMPLETE:
-            return "Reschedule failed. Inform the caller and search again."
-
-        message = f"Your appointment has been rescheduled. New confirmation ID: {new_ctx.confirmed_appointment_id}."
-        sms_sent = await dispatch_notification(new_ctx.mobile, message)
-        suffix = "" if sms_sent else " (SMS dispatch failed — read the new details aloud instead.)"
-        return f"Reschedule confirmed: appointment_id={new_ctx.confirmed_appointment_id}.{suffix}"
-
-    @function_tool()
-    async def confirm_cancellation_tool(
-        self, run_ctx: RunContext, caller_confirmed: bool
-    ) -> str:
-        """Finalize or abandon a cancellation based on explicit caller confirmation.
-
-        Args:
-            caller_confirmed: True only if the caller explicitly confirmed.
-        """
-        new_ctx = await self.state.fsm.confirm_cancellation(self.state.ctx, caller_confirmed)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "HIS API unavailable while cancelling. Escalating to a human receptionist now."
-        if not caller_confirmed:
-            return "Cancellation not confirmed. Ask if there's anything else."
-        if new_ctx.state != CallState.CALL_ENDED:
-            return "Cancellation failed. Offer to transfer to a receptionist."
-
-        message = "Your appointment has been cancelled as requested."
-        await dispatch_notification(new_ctx.mobile, message)
-        return "Appointment cancelled. Confirm with the caller and ask if there's anything else, then end the call."
-
-    # ------------------------------------------------------------------- #
-    # New patient registration (Release 3)
-    # ------------------------------------------------------------------- #
-
-    @function_tool()
-    async def collect_registration_details_tool(
+    async def submit_new_patient_details(
         self,
         run_ctx: RunContext,
         full_name: Optional[str] = None,
-        mobile: Optional[str] = None,
-        national_id: Optional[str] = None,
         date_of_birth: Optional[str] = None,
-        gender: Optional[str] = None,
-        nationality: Optional[str] = None,
+        mobile: Optional[str] = None,
     ) -> str:
-        """Incrementally collect new-patient registration details. Call this
-        repeatedly as the caller provides each piece of information.
+        """Submit any new-patient details the caller has given so far.
 
         Args:
-            full_name: Patient's full legal name.
-            mobile: Saudi mobile number.
-            national_id: National ID or Iqama number.
-            date_of_birth: ISO 8601 date (YYYY-MM-DD).
-            gender: 'male' or 'female'.
-            nationality: Patient's nationality.
+            full_name: Patient's full name.
+            date_of_birth: Gregorian date as YYYY-MM-DD.
+            mobile: Saudi mobile number, e.g. 05XXXXXXXX.
         """
-        payload = {
-            k: v
-            for k, v in {
-                "full_name": full_name,
-                "mobile": mobile,
-                "national_id": national_id,
-                "date_of_birth": date_of_birth,
-                "gender": gender,
-                "nationality": nationality,
-            }.items()
-            if v is not None
-        }
-        new_ctx = await self.state.fsm.collect_registration_details(self.state.ctx, payload)
-        self.state._set(new_ctx)
-
-        if new_ctx.state == CallState.SEND_OTP:
-            return "All required registration details collected. Now send the OTP."
-        missing = {"full_name", "mobile", "date_of_birth", "gender", "nationality"} - set(
-            new_ctx.registration_payload.keys()
-        )
-        return f"Still missing: {', '.join(sorted(missing))}. Ask the caller for these next."
-
-    @function_tool()
-    async def send_registration_otp_tool(self, run_ctx: RunContext) -> str:
-        """Send a one-time verification code via SMS to the mobile number on file."""
-        new_ctx = await self.state.fsm.send_registration_otp(self.state.ctx)
-        self.state._set(new_ctx)
-        if new_ctx.is_escalated:
-            return "Could not send OTP. Escalating to a human receptionist now."
-        return "OTP sent via SMS. Ask the caller to read back the 6-digit code."
-
-    @function_tool()
-    async def verify_registration_otp_tool(self, run_ctx: RunContext, otp_code: str) -> str:
-        """Verify the OTP code spoken back by the caller.
-
-        Args:
-            otp_code: The digits the caller read out from the SMS.
-        """
-        digits = re.sub(r"\D", "", otp_code)
-        new_ctx = await self.state.fsm.verify_registration_otp(self.state.ctx, digits)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "OTP verification failed too many times. Escalating to a human receptionist now."
-        if new_ctx.state != CallState.CREATE_PATIENT_RECORD:
-            return f"Incorrect OTP (attempt {new_ctx.otp_attempts}/{LIMITS.otp_max_attempts}). Ask the caller to try again."
-        return "OTP verified. Now create the patient record."
-
-    @function_tool()
-    async def create_patient_record_tool(self, run_ctx: RunContext) -> str:
-        """Create the new patient record in the HIS after successful OTP verification."""
-        new_ctx = await self.state.fsm.create_patient_record(self.state.ctx)
-        self.state._set(new_ctx)
-
-        if new_ctx.is_escalated:
-            return "Registration failed. Escalating to a human receptionist now."
-        if new_ctx.new_mrn:
-            return (
-                f"New patient record created, MRN {new_ctx.new_mrn}. Welcome the caller "
-                "and proceed directly into department selection for their first appointment."
-            )
-        return (
-            "A matching existing record was found (avoided creating a duplicate). "
-            "Proceed directly into department selection using the existing record."
+        return await self.act(
+            "submit_new_patient_details", full_name=full_name, date_of_birth=date_of_birth, mobile=mobile
         )
 
-    # ------------------------------------------------------------------- #
-    # Escalation
-    # ------------------------------------------------------------------- #
-
     @function_tool()
-    async def request_human_transfer(self, run_ctx: RunContext, reason: str) -> str:
-        """Transfer the caller to a human receptionist.
+    async def verify_otp_code(self, run_ctx: RunContext, code: str) -> str:
+        """Submit the SMS verification code the caller read out.
 
         Args:
-            reason: Brief reason for the transfer (e.g., 'caller asked for a human',
-                'repeated misunderstanding', 'complex request outside scope').
+            code: The digits of the code.
         """
-        new_ctx = await self.state.fsm.handle_human_request(self.state.ctx)
-        self.state._set(new_ctx)
-        return f"Transferring now ({reason}). Tell the caller they're being connected to a receptionist."
+        return await self.act("verify_otp_code", code=code)
+
+    @function_tool()
+    async def select_clinical_need(
+        self,
+        run_ctx: RunContext,
+        specialty_id: Optional[str] = None,
+        use_recent_visit: bool = False,
+        symptoms: Optional[str] = None,
+    ) -> str:
+        """Record which clinic the patient needs, after the caller agreed to it.
+
+        Args:
+            specialty_id: The clinic id from the clinic list in CURRENT STEP.
+            use_recent_visit: True if the caller wants a follow-up with their recent clinic/doctor.
+            symptoms: A short summary of the problem the caller described, if any.
+        """
+        return await self.act(
+            "select_clinical_need", specialty_id=specialty_id, use_recent_visit=use_recent_visit, symptoms=symptoms
+        )
+
+    @function_tool()
+    async def request_other_slots(
+        self, run_ctx: RunContext, preferred_date: Optional[str] = None, time_of_day: Optional[str] = None
+    ) -> str:
+        """Search again when none of the offered slots suit the caller.
+
+        Args:
+            preferred_date: Preferred date as YYYY-MM-DD, if given.
+            time_of_day: "morning", "afternoon" or "evening", if given.
+        """
+        return await self.act("request_other_slots", preferred_date=preferred_date, time_of_day=time_of_day)
+
+    @function_tool()
+    async def select_slot(self, run_ctx: RunContext, option: int) -> str:
+        """Choose one of the offered slots.
+
+        Args:
+            option: The option number from CURRENT STEP (1 or 2).
+        """
+        return await self.act("select_slot", option=option)
+
+    @function_tool()
+    async def confirm_action(self, run_ctx: RunContext, confirmed: bool) -> str:
+        """Record the caller's yes/no answer to the current confirmation question.
+
+        Args:
+            confirmed: True only if the caller explicitly said yes; False for no.
+        """
+        return await self.act("confirm_action", confirmed=confirmed)
+
+    @function_tool()
+    async def select_upcoming_appointment(self, run_ctx: RunContext, option: int) -> str:
+        """Choose which upcoming appointment the caller means.
+
+        Args:
+            option: The appointment number from CURRENT STEP.
+        """
+        return await self.act("select_upcoming_appointment", option=option)
+
+    @function_tool()
+    async def submit_reschedule_preference(
+        self, run_ctx: RunContext, preferred_date: Optional[str] = None, time_of_day: Optional[str] = None
+    ) -> str:
+        """Record when the caller would like the new appointment.
+
+        Args:
+            preferred_date: Preferred date as YYYY-MM-DD, if given.
+            time_of_day: "morning", "afternoon" or "evening", if given.
+        """
+        return await self.act("submit_reschedule_preference", preferred_date=preferred_date, time_of_day=time_of_day)
+
+    @function_tool()
+    async def provide_cancellation_reason(
+        self, run_ctx: RunContext, wants_reschedule_instead: bool, reason: Optional[str] = None
+    ) -> str:
+        """Record the caller's answer to the offer to reschedule instead of cancelling.
+
+        Args:
+            wants_reschedule_instead: True if they would rather reschedule.
+            reason: Short cancellation reason, if they gave one.
+        """
+        return await self.act(
+            "provide_cancellation_reason", wants_reschedule_instead=wants_reschedule_instead, reason=reason
+        )
+
+    @function_tool()
+    async def trigger_emergency_escalation(self, run_ctx: RunContext) -> str:
+        """Call immediately if the caller describes an acute emergency (chest pain,
+        trouble breathing, severe bleeding, unconsciousness, stroke)."""
+        return await self.act("trigger_emergency_escalation")
+
+    @function_tool()
+    async def request_human_reception(self, run_ctx: RunContext) -> str:
+        """Transfer to a human receptionist when the caller asks for a person."""
+        return await self.act("request_human_reception")
+
+    @function_tool()
+    async def report_unclear_input(self, run_ctx: RunContext) -> str:
+        """Call when the caller's answer does not fit the current question."""
+        return await self.act("report_unclear_input")
 
 
 # --------------------------------------------------------------------------- #
 # LiveKit entrypoint
 # --------------------------------------------------------------------------- #
+
+async def _caller_number(job_ctx: JobContext) -> Optional[str]:
+    """ANI from the SIP participant, if this is a phone call."""
+    try:
+        participant = await asyncio.wait_for(job_ctx.wait_for_participant(), timeout=10)
+    except asyncio.TimeoutError:
+        return None
+    return participant.attributes.get("sip.phoneNumber") if participant.attributes else None
+
+
 @server.rtc_session(agent_name="hospital-voice-agent")
 async def entrypoint(job_ctx: JobContext) -> None:
     await job_ctx.connect()
 
-    his_client = await asyncio.to_thread(HISClient);
-    session_state = HospitalCallSession(his_client)
+    his_client = await asyncio.to_thread(HISClient)
+    call = HospitalCallSession(his_client, caller_number=await _caller_number(job_ctx))
+    logger.info("Session %s started", call.ctx.session_id)
 
-    # Cleanup must happen when the LiveKit JOB ends,
-    # not when entrypoint() returns.
     async def cleanup() -> None:
+        # Always release uncommitted slot holds when the room goes away.
+        call.ctx = await call.fsm.cleanup_holds(call.ctx)
         await his_client.aclose()
-        logger.info(
-            "Session %s ended and resources released.",
-            session_state.ctx.session_id,
-        )
+        logger.info("Session %s ended; holds released and resources closed", call.ctx.session_id)
 
     job_ctx.add_shutdown_callback(cleanup)
 
-    # Default to English at greeting; the caller's first utterance / an
-    # explicit language prompt can switch this via `set_call_intent`-adjacent
-    # flow in a fuller implementation. Kept simple here per the FSM's
-    # LANGUAGE_CONFIRM state, which agent.py drives via STT language hint.
-    initial_language = Language.ENGLISH
-    # session_state.ctx = session_state.fsm.set_language(session_state.ctx, initial_language)
-
     stt_engine = deepgram.STT(
-        model="nova-3-medical",
-        language="en",
-        keyterm=STT_KEYTERMS_EN,
+        model="nova-3-medical" if GREETING_STT_LANGUAGE == "en" else "nova-3",
+        language=GREETING_STT_LANGUAGE,
+        keyterm=STT_KEYTERMS_EN if GREETING_STT_LANGUAGE == "en" else STT_KEYTERMS_EN + STT_KEYTERMS_AR,
         interim_results=True,
     )
-
-    llm_engine = lk_openai.LLM(
-        model=LLM_SETTINGS.model,
-        temperature=LLM_SETTINGS.temperature,
-    )
+    llm_engine = lk_openai.LLM(model=LLM_SETTINGS.model, temperature=LLM_SETTINGS.temperature)
 
     @llm_engine.on("error")
     def _on_llm_error(ev: Any) -> None:
-        # LiveKit wraps any transport failure as a generic "Connection error.";
-        # log the underlying exception chain (types + library messages only,
-        # never request payloads) so the real cause is visible.
         chain = []
         cause = ev.error.__cause__
         while cause is not None and len(chain) < 5:
-            chain.append(f"{type(cause).__module__}.{type(cause).__name__}: {cause}")
+            chain.append(f"{type(cause).__module__}.{type(cause).__name__}")
             cause = cause.__cause__ or cause.__context__
         logger.warning(
             "LLM error in session %s (recoverable=%s): %s | cause chain: %s",
-            session_state.ctx.session_id,
-            ev.recoverable,
-            type(ev.error).__name__,
-            " <- ".join(chain) or "none",
+            call.ctx.session_id, ev.recoverable, type(ev.error).__name__, " <- ".join(chain) or "none",
         )
 
-    def create_tts_engine(lang: Language) :
-        cfg = TTS_VOICES[lang]
-
-        # Fish Audio for English & Saudi Arabic
-        model_name = cfg.model.split("/", 1)[1]  # Extracts "drama-3" or "s2.1-pro"
-        return fishaudio.TTS(
-            model=model_name,
-            voice_id=cfg.voice_id,
-            speed=float(cfg.speed),
-            latency_mode="balanced",
-        )
-
-
-    # Initialize at call start
-    tts_engine = create_tts_engine(initial_language)
-    
+    english_voice = TTS_VOICES[Language.ENGLISH]
+    tts_engine = fishaudio.TTS(
+        model=english_voice.model.split("/", 1)[1],
+        voice_id=english_voice.voice_id,
+        speed=float(english_voice.speed),
+        latency_mode="balanced",
+    )
     vad_engine = silero.VAD.load(
         min_speech_duration=VAD_SETTINGS.min_speech_duration,
         min_silence_duration=VAD_SETTINGS.min_silence_duration,
         activation_threshold=VAD_SETTINGS.activation_threshold,
     )
-    
 
-    agent = HospitalAgent(session_state, initial_language)
+    agent = HospitalAgent(call)
+    session = AgentSession(stt=stt_engine, llm=llm_engine, tts=tts_engine, vad=vad_engine)
 
-    session = AgentSession(
-        stt=stt_engine,
-        llm=llm_engine,
-        tts=tts_engine,
-        vad=vad_engine,
+    async def apply_out_of_band(result: Optional[TurnResult]) -> None:
+        """Apply a turn that did not come from an LLM tool (emergency guard,
+        DTMF) and have the agent speak the next step."""
+        if result is None:
+            return
+        await agent.apply(result)
+        session.interrupt()
+        session.generate_reply(instructions=result.say)
+
+    async def guard_transcript(transcript: str) -> None:
+        try:
+            async with call.lock:
+                result = await call.fsm.check_transcript(call.ctx, transcript)
+            if result is not None:
+                logger.warning("Session %s: emergency language detected", call.ctx.session_id)
+                await apply_out_of_band(result)
+        except Exception:
+            logger.exception("Emergency guard failed for session %s", call.ctx.session_id)
+
+    @session.on("user_input_transcribed")
+    def _on_transcribed(ev: Any) -> None:
+        if ev.is_final and ev.transcript:
+            asyncio.create_task(guard_transcript(ev.transcript))
+
+    async def handle_dtmf(digit: str) -> None:
+        try:
+            async with call.lock:
+                if digit == "*":
+                    call.dtmf_buffer = ""
+                    return
+                expected = call.fsm.expected_dtmf_length(call.ctx)
+                if expected is None:
+                    return
+                if digit != "#":
+                    call.dtmf_buffer += digit
+                if digit == "#" or len(call.dtmf_buffer) >= expected:
+                    digits, call.dtmf_buffer = call.dtmf_buffer, ""
+                    result = await call.fsm.handle_dtmf(call.ctx, digits)
+                else:
+                    return
+            await apply_out_of_band(result)
+        except Exception:
+            logger.exception("DTMF handling failed for session %s", call.ctx.session_id)
+
+    @job_ctx.room.on("sip_dtmf_received")
+    def _on_dtmf(dtmf: rtc.SipDTMF) -> None:
+        asyncio.create_task(handle_dtmf(dtmf.digit))
+
+    closing: dict[str, bool] = {"started": False}
+
+    async def close_after(handle: Any) -> None:
+        try:
+            await handle.wait_for_playout()
+        finally:
+            logger.info("Session %s: closing call", call.ctx.session_id)
+            session.shutdown()
+
+    @session.on("speech_created")
+    def _on_speech_created(ev: Any) -> None:
+        # The first speech after END_CALL / EMERGENCY is the goodbye or the
+        # 997 advice: hang up once it has been played.
+        if agent._ending and not closing["started"]:
+            closing["started"] = True
+            asyncio.create_task(close_after(ev.speech_handle))
+
+    await session.start(
+        agent=agent,
+        room=job_ctx.room,
+        room_input_options=RoomInputOptions(noise_cancellation=noise_cancellation.BVC()),
     )
-
-    async def _guard_turn(state: HospitalCallSession, transcript: str) -> None:
-            try:
-                await state.guard_emergency(transcript)
-            except Exception:
-                logger.exception("Emergency guardrail check failed for session %s", state.ctx.session_id)
-
-    @session.on("user_speech_committed")
-    def _on_user_speech(msg: Any) -> None:
-        # Run emergency-language guardrail on every committed user turn,
-        # independent of whatever tool the LLM decides to call. This is the
-        # deterministic backstop described in escalation.py.
-        transcript = getattr(msg, "text", "") or ""
-        asyncio.create_task(_guard_turn(session_state, transcript))
-
-    
-
-    try:
-        await session.start(agent=agent, room=job_ctx.room, room_input_options = RoomInputOptions(
-            noise_cancellation = noise_cancellation.BVC()
-        ))
-        await session.generate_reply(
-            instructions=(
-                f"Welcome the caller to {HOSPITAL_NAME}. "
-                "Do not ask about appointments yet. "
-                "Ask the caller to choose their preferred language: "
-                "English or Arabic. "
-                "When the caller chooses a language, you MUST call "
-                "select_language_tool before continuing the conversation."
-            )
-        )
-
-        
-
-    finally:
-        # HIPAA zero-retention: ensure no session state or HIS client
-        # resources leak past this call. `session_state.ctx` lives only in
-        # process memory and is discarded when this worker process exits;
-        # nothing here writes transcripts or PII to persistent disk.
-        #await his_client.aclose()
-        logger.info("Session %s ended and resources released.", session_state.ctx.session_id)
+    session.say(BILINGUAL_GREETING.format(hospital_name=HOSPITAL_NAME), allow_interruptions=True)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    # cli.run_app(WorkerOptions(
-    #     entrypoint_fnc=entrypoint,
-    #     agent_name="hospital-voice-agent"
-    #     ))
     cli.run_app(server)

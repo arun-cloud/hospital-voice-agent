@@ -1,0 +1,351 @@
+import pytest
+
+from config import LIMITS, CallIntent, CallState, Language, PaymentMode
+from escalation import EscalationEngine
+from state_machine import HospitalFSM, new_call_context
+from fakes import NOW, FakeGateway, at, make_valid_id
+
+pytestmark = pytest.mark.asyncio
+
+NID = make_valid_id("1")
+MOBILE = "0551234567"
+
+
+class RecordingEscalation(EscalationEngine):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    async def log_event(self, session_id, signal):
+        self.events.append(signal.reason.value)
+
+
+def build(**patient_overrides):
+    gw = FakeGateway()
+    patient = {
+        "patient_id": "P1", "mrn": "MRN1", "full_name": "Test Patient",
+        "mobile": MOBILE, "date_of_birth": "1990-04-12", "id_type": "national_id",
+    }
+    patient.update(patient_overrides)
+    gw.patients[NID] = patient
+    esc = RecordingEscalation()
+    fsm = HospitalFSM(gw, esc, now_fn=lambda: NOW)
+    return fsm, gw, esc
+
+
+async def start(fsm, intent="book", caller=None):
+    ctx = new_call_context("s1", caller_number=caller)
+    r = await fsm.handle_turn(ctx, "select_language_and_intent", language="en", intent=intent)
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER
+    return r.ctx
+
+
+async def verified(fsm, intent="book", caller=None):
+    ctx = await start(fsm, intent, caller)
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
+    return (await fsm.handle_turn(ctx, "verify_dob", date_of_birth="1990-04-12")).ctx
+
+
+# --------------------------------------------------------------- greeting
+
+async def test_language_only_then_intent():
+    fsm, _, _ = build()
+    ctx = new_call_context("s1")
+    r = await fsm.handle_turn(ctx, "select_language_and_intent", language="ar")
+    assert r.ctx.state == CallState.GREETING and r.ctx.language == Language.ARABIC
+    r = await fsm.handle_turn(r.ctx, "select_language_and_intent", language="en", intent="cancel")
+    # Language stays locked to Arabic.
+    assert r.ctx.language == Language.ARABIC
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and r.ctx.intent == CallIntent.CANCEL
+
+
+async def test_dtmf_language_selection():
+    fsm, _, _ = build()
+    r = await fsm.handle_dtmf(new_call_context("s1"), "1")
+    assert r.ctx.language == Language.ARABIC
+
+
+async def test_tools_are_gated_by_state():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "select_slot", option=1)
+    assert not r.accepted and r.ctx.state == CallState.COLLECT_IDENTIFIER
+
+
+# --------------------------------------------------------------- identity
+
+async def test_invalid_id_three_times_hands_off():
+    fsm, gw, esc = build()
+    ctx = await start(fsm)
+    for _ in range(LIMITS.max_id_attempts):
+        ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number="1234567890")).ctx
+    assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+    assert not any(c[0] == "lookup" for c in gw.calls), "invalid IDs must never hit the HIS"
+
+
+async def test_dob_required_even_when_caller_id_matches():
+    fsm, _, _ = build()
+    ctx = await start(fsm, caller="+966551234567")
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
+    assert ctx.ani_matches_file is True
+    assert ctx.state == CallState.VERIFY_IDENTITY and not ctx.is_verified
+    # No appointment data may be fetched before DOB.
+    assert ctx.upcoming == ()
+
+
+async def test_two_dob_failures_trigger_otp_then_three_otp_failures_hand_off():
+    fsm, gw, esc = build()
+    ctx = await start(fsm, intent="cancel")
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
+    ctx = (await fsm.handle_turn(ctx, "verify_dob", date_of_birth="1991-01-01")).ctx
+    assert ctx.state == CallState.VERIFY_IDENTITY
+    ctx = (await fsm.handle_turn(ctx, "verify_dob", date_of_birth="1991-01-02")).ctx
+    assert ctx.state == CallState.SMS_OTP_CHALLENGE
+    assert ("send_otp", MOBILE) in gw.calls
+    for _ in range(LIMITS.max_otp_attempts):
+        ctx = (await fsm.handle_turn(ctx, "verify_otp_code", code="9999")).ctx
+    assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+    assert esc.events[-1] == "otp_failed"
+
+
+async def test_otp_success_after_dob_failures_verifies():
+    fsm, gw, _ = build()
+    gw.upcoming = [{"appointment_id": "55", "doctor_id": "7", "doctor_name": "Dr. Sami",
+                    "department_id": "10", "department_name": "Cardiology", "start_time": at(72)}]
+    ctx = await start(fsm, intent="cancel")
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
+    for d in ("1991-01-01", "1991-01-02"):
+        ctx = (await fsm.handle_turn(ctx, "verify_dob", date_of_birth=d)).ctx
+    ctx = (await fsm.handle_turn(ctx, "verify_otp_code", code="١٢٣٤")).ctx
+    assert ctx.is_verified
+    assert ctx.state == CallState.CAPTURE_CANCELLATION_REASON
+
+
+# --------------------------------------------------------------- new patient
+
+async def test_new_patient_onboarding():
+    fsm, gw, _ = build()
+    new_id = make_valid_id("2")
+    ctx = await start(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=new_id)).ctx
+    assert ctx.state == CallState.NEW_PATIENT_CONSENT
+    ctx = (await fsm.handle_turn(ctx, "submit_pdpl_consent", consented=True)).ctx
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="Noura Ali")
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "date_of_birth" in r.say
+    ctx = (await fsm.handle_turn(r.ctx, "submit_new_patient_details", date_of_birth="1995-02-03", mobile="+966501112222")).ctx
+    assert ctx.state == CallState.SMS_OTP_CHALLENGE
+    ctx = (await fsm.handle_turn(ctx, "verify_otp_code", code="1234")).ctx
+    created = [c[1] for c in gw.calls if c[0] == "create_patient"][0]
+    assert created["mobile"] == "0501112222" and created["pdpl_consent"] is True
+    assert ctx.mrn == "MRN-NEW" and ctx.is_verified
+    assert ctx.state == CallState.NARROW_CLINICAL_NEED
+
+
+async def test_declined_consent_hands_off():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=make_valid_id("2"))).ctx
+    ctx = (await fsm.handle_turn(ctx, "submit_pdpl_consent", consented=False)).ctx
+    assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+
+
+async def test_unknown_id_on_cancel_offers_booking():
+    fsm, _, _ = build()
+    ctx = await start(fsm, intent="cancel")
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=make_valid_id("2"))).ctx
+    assert ctx.state == CallState.CLOSING
+    ctx = (await fsm.handle_turn(ctx, "select_language_and_intent", language="en", intent="book")).ctx
+    assert ctx.state == CallState.NEW_PATIENT_CONSENT
+
+
+# --------------------------------------------------------------- booking
+
+async def test_full_booking_flow_holds_then_commits():
+    fsm, gw, _ = build()
+    ctx = await verified(fsm)
+    assert ctx.state == CallState.NARROW_CLINICAL_NEED
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    assert ctx.state == CallState.FETCH_SLOTS and len(ctx.offered_slots) == 2
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    assert ctx.state == CallState.CONFIRM_BOOKING
+    assert gw.holds[ctx.hold_id]["ttl"] == 120
+    ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=True)).ctx
+    assert ctx.state == CallState.CLOSING and ctx.last_outcome == "booked"
+    assert ("commit", "101") in gw.calls and gw.sms == ["booking_confirmed"]
+    ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=False)).ctx
+    assert ctx.state == CallState.END_CALL
+
+
+async def test_stage2_nphies_not_covered_falls_back_to_cash():
+    fsm, gw, _ = build()
+    gw.coverage = {"inforce": True}
+    gw.site_eligibility = "out-network"
+    ctx = await verified(fsm)
+    assert ctx.payment_mode == PaymentMode.INSURANCE
+    r = await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")
+    assert r.ctx.payment_mode == PaymentMode.CASH and r.ctx.self_pay_notice
+    assert "Self-pay" in r.say
+    assert gw.calls[-1][0] == "slots" and gw.calls[-1][1][1] == "CASH"
+
+
+async def test_stage2_nphies_eligible_keeps_insurance():
+    fsm, gw, _ = build()
+    gw.coverage = {"inforce": True}
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="Cardiology")).ctx
+    assert ctx.payment_mode == PaymentMode.INSURANCE and ctx.eligibility_ref == "ELIG-1"
+
+
+async def test_slot_conflict_offers_next_slot():
+    fsm, gw, _ = build()
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    first = ctx.offered_slots[0]["slot_id"]
+    gw.taken_slot_ids.add(first)
+    r = await fsm.handle_turn(ctx, "select_slot", option=1)
+    assert r.ctx.state == CallState.FETCH_SLOTS
+    assert first not in [s["slot_id"] for s in r.ctx.offered_slots]
+    assert "taken" in r.say
+
+
+async def test_declining_confirmation_releases_hold():
+    fsm, gw, _ = build()
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    hold = ctx.hold_id
+    ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=False)).ctx
+    assert hold in gw.released and ctx.hold_id is None
+    assert ctx.state == CallState.FETCH_SLOTS
+
+
+async def test_emergency_in_transcript_overrides_and_releases_hold():
+    fsm, gw, esc = build()
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    r = await fsm.check_transcript(ctx, "عندي ألم في صدري الحين")
+    assert r.ctx.state == CallState.EMERGENCY_ESCALATION
+    assert gw.released and "997" in r.say
+    assert esc.events[-1] == "emergency_detected"
+
+
+async def test_cleanup_holds_on_disconnect():
+    fsm, gw, _ = build()
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=2)).ctx
+    ctx = await fsm.cleanup_holds(ctx)
+    assert gw.released == ["101"] and ctx.hold_id is None
+
+
+async def test_three_unclear_answers_hand_off():
+    fsm, _, _ = build()
+    ctx = await verified(fsm)
+    for _ in range(LIMITS.max_nlu_failures):
+        ctx = (await fsm.handle_turn(ctx, "report_unclear_input")).ctx
+    assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+
+
+# --------------------------------------------------------------- reschedule / cancel
+
+def _appointment(hours):
+    return {"appointment_id": "55", "doctor_id": "7", "doctor_name": "Dr. Sami",
+            "department_id": "10", "department_name": "Cardiology", "start_time": at(hours)}
+
+
+async def test_24h_cutoff_hands_off():
+    fsm, gw, esc = build()
+    gw.upcoming = [_appointment(23)]
+    ctx = await verified(fsm, intent="reschedule")
+    assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+    assert esc.events[-1] == "within_24h_cutoff"
+
+
+async def test_outside_cutoff_allows_reschedule_and_swaps_atomically():
+    fsm, gw, _ = build()
+    gw.upcoming = [_appointment(25), {**_appointment(100), "appointment_id": "56"}]
+    ctx = await verified(fsm, intent="reschedule")
+    assert ctx.state == CallState.FETCH_UPCOMING_APPOINTMENTS
+    ctx = (await fsm.handle_turn(ctx, "select_upcoming_appointment", option=1)).ctx
+    assert ctx.state == CallState.GATHER_RESCHEDULE_PREFERENCE
+    ctx = (await fsm.handle_turn(ctx, "submit_reschedule_preference", time_of_day="morning")).ctx
+    assert ctx.state == CallState.FETCH_SLOTS
+    assert all(s["doctor_id"] == "7" for s in ctx.offered_slots), "must stay with the same doctor"
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    assert ctx.state == CallState.CONFIRM_RESCHEDULE
+    assert gw.holds[ctx.hold_id]["rescheduled_from"] == "55"
+    ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=True)).ctx
+    assert ("reschedule", ("55", "101")) in gw.calls
+    assert ctx.state == CallState.CLOSING and gw.sms == ["appointment_rescheduled"]
+
+
+async def test_failed_reschedule_never_cancels_old_appointment():
+    fsm, gw, _ = build()
+    gw.upcoming = [_appointment(48)]
+    gw.reschedule_fails = True
+    ctx = await verified(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_reschedule_preference")).ctx
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    held = ctx.hold_id
+    ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=True)).ctx
+    assert "55" not in gw.cancelled
+    assert held in gw.released
+    assert ctx.state == CallState.FETCH_SLOTS
+
+
+async def test_reschedule_rechecks_nphies_for_new_date():
+    fsm, gw, _ = build()
+    gw.coverage = {"inforce": True}
+    gw.site_eligibility = "limit-exhausted"
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_reschedule_preference")).ctx
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    assert ctx.payment_mode == PaymentMode.CASH and ctx.self_pay_notice
+    assert gw.calls[-1] == ("nphies", ("10", at(26)[:10]))
+
+
+async def test_cancel_offers_pivot_then_cancels():
+    fsm, gw, _ = build()
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent="cancel")
+    assert ctx.state == CallState.CAPTURE_CANCELLATION_REASON
+    ctx = (await fsm.handle_turn(ctx, "provide_cancellation_reason", wants_reschedule_instead=False, reason="travel")).ctx
+    assert ctx.state == CallState.CONFIRM_CANCEL
+    ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=True)).ctx
+    assert ("cancel", ("55", "travel")) in gw.calls
+    assert ctx.state == CallState.CLOSING and gw.sms == ["appointment_cancelled"]
+
+
+async def test_cancel_pivot_to_reschedule():
+    fsm, gw, _ = build()
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent="cancel")
+    ctx = (await fsm.handle_turn(ctx, "provide_cancellation_reason", wants_reschedule_instead=True)).ctx
+    assert ctx.intent == CallIntent.RESCHEDULE
+    assert ctx.state == CallState.GATHER_RESCHEDULE_PREFERENCE
+    assert gw.cancelled == []
+
+
+async def test_gateway_outage_hands_off_instead_of_crashing():
+    from his_client import HISUnavailableError
+
+    fsm, gw, esc = build()
+
+    async def boom(_):
+        raise HISUnavailableError("down")
+
+    gw.lookup_patient_and_eligibility = boom
+    ctx = await start(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
+    assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+    assert esc.events[-1] == "his_api_unavailable"
+
+
+async def test_terminal_state_rejects_tools():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    ctx = (await fsm.handle_turn(ctx, "request_human_reception")).ctx
+    r = await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)
+    assert not r.accepted and r.ctx.state == CallState.HUMAN_RECEPTION_HANDOFF

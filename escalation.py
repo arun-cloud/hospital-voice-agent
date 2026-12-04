@@ -41,10 +41,11 @@ class EscalationSignal:
     severity: str  # "critical" | "high" | "medium"
 
     @staticmethod
-    def emergency_detected(transcript_snippet: str) -> "EscalationSignal":
+    def emergency_detected(transcript_snippet: str = "") -> "EscalationSignal":
+        # The transcript itself is never stored: it may contain PII.
         return EscalationSignal(
             reason=EscalationReason.EMERGENCY_DETECTED,
-            detail=f"Emergency language detected in caller speech.",
+            detail="Emergency language detected in caller speech.",
             severity="critical",
         )
 
@@ -57,35 +58,11 @@ class EscalationSignal:
         )
 
     @staticmethod
-    def verification_failed(attempts: int) -> "EscalationSignal":
-        return EscalationSignal(
-            reason=EscalationReason.VERIFICATION_FAILED_TWICE,
-            detail=f"Patient verification failed {attempts} time(s).",
-            severity="high",
-        )
-
-    @staticmethod
-    def speech_uninterpretable(attempts: int) -> "EscalationSignal":
-        return EscalationSignal(
-            reason=EscalationReason.SPEECH_UNINTELLIGIBLE_THRICE,
-            detail=f"Speech uninterpretable after {attempts} attempt(s).",
-            severity="medium",
-        )
-
-    @staticmethod
     def his_api_unavailable(detail: str) -> "EscalationSignal":
         return EscalationSignal(
             reason=EscalationReason.HIS_API_UNAVAILABLE,
             detail=f"HIS API unavailable: {detail}",
             severity="high",
-        )
-
-    @staticmethod
-    def low_confidence(confidence: float) -> "EscalationSignal":
-        return EscalationSignal(
-            reason=EscalationReason.LOW_CONFIDENCE,
-            detail=f"ASR/NLU confidence {confidence:.2f} below baseline.",
-            severity="medium",
         )
 
     @staticmethod
@@ -95,6 +72,10 @@ class EscalationSignal:
             detail=f"Unhandled exception: {detail}",
             severity="critical",
         )
+
+    @staticmethod
+    def for_reason(reason: EscalationReason, detail: str, severity: str = "medium") -> "EscalationSignal":
+        return EscalationSignal(reason=reason, detail=detail, severity=severity)
 
 
 # --------------------------------------------------------------------------- #
@@ -137,15 +118,18 @@ class EscalationEngine:
     def __init__(self, transfer_sink: Optional[TransferSink] = None):
         self._transfer_sink = transfer_sink or SIPTransferStub()
 
-    def contains_emergency_language(self, transcript: str, language: Language) -> bool:
+    def contains_emergency_language(self, transcript: str, language: Optional[Language] = None) -> bool:
+        """Checks Arabic and English keywords regardless of the selected
+        language: callers code-switch, and before language selection the
+        language is not known yet."""
         if not transcript:
             return False
         lowered = transcript.lower()
-        keywords = EMERGENCY_KEYWORDS.get(language, [])
-        # Also check the English list as a fallback in case a bilingual
-        # caller code-switches mid-sentence.
-        combined = keywords if language == Language.ENGLISH else keywords + EMERGENCY_KEYWORDS[Language.ENGLISH]
-        return any(kw.lower() in lowered for kw in combined)
+        return any(
+            kw.lower() in lowered
+            for keywords in EMERGENCY_KEYWORDS.values()
+            for kw in keywords
+        )
 
     async def log_event(self, session_id: str, signal: EscalationSignal) -> None:
         """Persist the escalation event and trigger the transfer stub.
