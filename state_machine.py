@@ -240,13 +240,33 @@ def _parse_option(value: Any, options: tuple[dict[str, Any], ...], id_key: str) 
     return next((o for o in options if str(o.get(id_key)) == str(value)), None)
 
 
-def speak_time(iso_local: str) -> str:
-    """'2026-12-06T10:30' -> 'Sunday 06 December 2026 at 10:30'."""
+_AR_DAYS = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
+_AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+              "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+
+
+def _lang(ctx: "CallContext") -> str:
+    return ctx.language.value if ctx.language else "en"
+
+
+def speak_time(iso_local: str, language: Optional[str] = "en") -> str:
+    """Date and time the way a receptionist would say it.
+    '2026-12-09T14:30' -> 'Wednesday, 9 December at 2:30 PM'
+                       -> 'الأربعاء 9 ديسمبر الساعة 2:30 مساءً' (Arabic).
+    The year is only said when it is not the current year."""
     try:
         value = parse_local(iso_local)
     except ValueError:
         return iso_local
-    return value.strftime("%A %d %B %Y at %H:%M")
+    hour12 = value.hour % 12 or 12
+    clock = f"{hour12}" if value.minute == 0 else f"{hour12}:{value.minute:02d}"
+    show_year = value.year != riyadh_now().year
+    if (language or "en").startswith("ar"):
+        period = "صباحاً" if value.hour < 12 else ("ظهراً" if value.hour == 12 else "مساءً")
+        year = f" {value.year}" if show_year else ""
+        return f"{_AR_DAYS[value.weekday()]} {value.day} {_AR_MONTHS[value.month - 1]}{year} الساعة {clock} {period}"
+    year = f" {value.year}" if show_year else ""
+    return f"{value.strftime('%A')}, {value.day} {value.strftime('%B')}{year} at {clock} {'AM' if value.hour < 12 else 'PM'}"
 
 
 # --------------------------------------------------------------------------- #
@@ -396,26 +416,26 @@ class HospitalFSM:
             ))
         elif ctx.state == CallState.FETCH_SLOTS:
             for i, slot in enumerate(ctx.offered_slots, 1):
-                lines.append(f"Option {i}: {slot.get('doctor_name') or 'the doctor'}, {speak_time(slot['start_time'])}")
+                lines.append(f"Option {i}: {slot.get('doctor_name') or 'the doctor'}, {speak_time(slot['start_time'], _lang(ctx))}")
             lines.append(self._payment_line(ctx))
         elif ctx.state in (CallState.CONFIRM_BOOKING, CallState.CONFIRM_RESCHEDULE) and ctx.selected_slot:
             slot = ctx.selected_slot
             if ctx.state == CallState.CONFIRM_RESCHEDULE and ctx.target_appointment:
-                lines.append(f"OLD: {speak_time(ctx.target_appointment['start_time'])}")
-                lines.append(f"NEW: {slot.get('doctor_name')}, {speak_time(slot['start_time'])}")
+                lines.append(f"OLD: {speak_time(ctx.target_appointment['start_time'], _lang(ctx))}")
+                lines.append(f"NEW: {slot.get('doctor_name')}, {speak_time(slot['start_time'], _lang(ctx))}")
             else:
                 lines.append(
                     f"Doctor: {slot.get('doctor_name')}; Clinic: {ctx.specialty_name or ''}; "
-                    f"When: {speak_time(slot['start_time'])}"
+                    f"When: {speak_time(slot['start_time'], _lang(ctx))}"
                 )
             lines.append(self._payment_line(ctx))
         elif ctx.state == CallState.FETCH_UPCOMING_APPOINTMENTS:
             for i, appt in enumerate(ctx.upcoming, 1):
                 who = appt.get("doctor_name") or appt.get("department_name") or "the clinic"
-                lines.append(f"Appointment {i}: {who}, {speak_time(appt['start_time'])}")
+                lines.append(f"Appointment {i}: {who}, {speak_time(appt['start_time'], _lang(ctx))}")
         elif ctx.state == CallState.CONFIRM_CANCEL and ctx.target_appointment:
             appt = ctx.target_appointment
-            lines.append(f"Appointment: {appt.get('doctor_name') or 'the clinic'}, {speak_time(appt['start_time'])}")
+            lines.append(f"Appointment: {appt.get('doctor_name') or 'the clinic'}, {speak_time(appt['start_time'], _lang(ctx))}")
         allowed = sorted(allowed_actions(ctx.state))
         if allowed:
             lines.append("Tools you may call now: " + ", ".join(allowed))
@@ -730,13 +750,23 @@ class HospitalFSM:
     # ------------------------------------------------------------------- #
 
     async def _route_verified(self, ctx: CallContext) -> TurnResult:
+        verified = self._verified_note(ctx)
         if ctx.intent == CallIntent.BOOK:
             if not ctx.departments:
                 ctx = ctx.evolve(departments=tuple(await self._gw.list_departments()))
-            return self._result(ctx.evolve(state=CallState.NARROW_CLINICAL_NEED), "Identity verified.")
+            return self._result(ctx.evolve(state=CallState.NARROW_CLINICAL_NEED), verified)
         if ctx.intent in (CallIntent.RESCHEDULE, CallIntent.CANCEL):
-            return await self._enter_upcoming(ctx, "Identity verified.")
-        return self._result(ctx.evolve(state=CallState.CLOSING), "Identity verified. Ask what they need.")
+            return await self._enter_upcoming(ctx, verified)
+        return self._result(ctx.evolve(state=CallState.CLOSING), f"{verified} Ask what they need.")
+
+    @staticmethod
+    def _verified_note(ctx: CallContext) -> str:
+        """Tell the model to greet the verified caller by first name, once."""
+        first_name = (ctx.patient_name or "").split()[0] if (ctx.patient_name or "").strip() else ""
+        if not first_name:
+            return "Identity verified. Thank the caller briefly."
+        return (f"Identity verified. Thank the caller by first name ({first_name.title()}) once, "
+                "warmly (e.g. 'Thank you, Ahmed.'), then continue.")
 
     # ------------------------------------------------------------------- #
     # Booking: clinical need, NPHIES stage 2, slots, hold, commit
@@ -890,7 +920,7 @@ class HospitalFSM:
         )
         logger.info("Session %s: booking committed (%s)", ctx.session_id, booking["appointment_id"])
         await self._gw.send_sms_notification(ctx.mobile_on_file or "", "booking_confirmed", {
-            "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", "")),
+            "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", ""), _lang(ctx)),
             "reference": booking.get("reference"), "language": (ctx.language or Language.ENGLISH).value,
         })
         ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="booked")
@@ -933,9 +963,9 @@ class HospitalFSM:
             )
         if ctx.intent == CallIntent.RESCHEDULE:
             return self._result(ctx.evolve(state=CallState.GATHER_RESCHEDULE_PREFERENCE),
-                                f"{note} Appointment found: {speak_time(appt['start_time'])}.".strip())
+                                f"{note} Appointment found: {speak_time(appt['start_time'], _lang(ctx))}.".strip())
         return self._result(ctx.evolve(state=CallState.CAPTURE_CANCELLATION_REASON),
-                            f"{note} Appointment found: {speak_time(appt['start_time'])}.".strip())
+                            f"{note} Appointment found: {speak_time(appt['start_time'], _lang(ctx))}.".strip())
 
     @staticmethod
     def _clean_date(value: Optional[str]) -> Optional[str]:
@@ -984,7 +1014,7 @@ class HospitalFSM:
         )
         logger.info("Session %s: reschedule committed (old %s -> new %s)", ctx.session_id, old_id, result["appointment_id"])
         await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_rescheduled", {
-            "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", "")),
+            "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", ""), _lang(ctx)),
             "reference": result.get("reference"), "language": (ctx.language or Language.ENGLISH).value,
         })
         ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="rescheduled")
@@ -1017,7 +1047,7 @@ class HospitalFSM:
         ctx = ctx.evolve(state=CallState.CANCEL_COMMITTED)
         logger.info("Session %s: cancellation committed (%s)", ctx.session_id, appt.get("appointment_id"))
         await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_cancelled", {
-            "when": speak_time(appt.get("start_time", "")), "language": (ctx.language or Language.ENGLISH).value,
+            "when": speak_time(appt.get("start_time", ""), _lang(ctx)), "language": (ctx.language or Language.ENGLISH).value,
         })
         ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="cancelled")
         return self._result(ctx, "The appointment is cancelled and an SMS was sent. Tell the caller.")

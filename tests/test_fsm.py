@@ -349,3 +349,30 @@ async def test_terminal_state_rejects_tools():
     ctx = (await fsm.handle_turn(ctx, "request_human_reception")).ctx
     r = await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)
     assert not r.accepted and r.ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+
+
+# --- Voice wording (Staging feedback 2026-12-07) ---------------------------- #
+
+async def test_speak_time_is_natural_in_english_and_arabic():
+    from state_machine import speak_time
+    from his_client import riyadh_now
+    year = riyadh_now().year
+    assert speak_time(f"{year}-12-09T14:30", "en").endswith(", 9 December at 2:30 PM")
+    assert speak_time(f"{year}-12-09T09:00", "en").endswith("9 December at 9 AM")
+    ar = speak_time(f"{year}-12-09T14:30", "ar-SA")
+    assert "ديسمبر" in ar and "2:30" in ar and "مساءً" in ar
+    assert "YYYY" not in ar and str(year) not in ar
+    assert str(year + 1) in speak_time(f"{year + 1}-01-05T10:00", "en")
+
+
+async def test_verify_dob_prompt_never_asks_for_a_format():
+    from config import STATE_GUIDANCE, CallState
+    text = STATE_GUIDANCE[CallState.VERIFY_IDENTITY]
+    assert "Never tell the caller a format" in text
+
+
+async def test_verified_note_greets_by_first_name():
+    from state_machine import HospitalFSM, CallContext
+    note = HospitalFSM._verified_note(CallContext(session_id="s", patient_name="AHMED MOHAMMED ALI"))
+    assert "Ahmed" in note
+    assert "Thank the caller briefly" in HospitalFSM._verified_note(CallContext(session_id="s"))

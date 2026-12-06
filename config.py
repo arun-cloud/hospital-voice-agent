@@ -194,9 +194,11 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "type it on the keypad. Pass the digits exactly as heard to submit_identifier."
     ),
     CallState.VERIFY_IDENTITY: (
-        "Ask for the patient's date of birth to confirm identity. Convert what they say to "
-        "YYYY-MM-DD (Gregorian; if they give a Hijri date, ask for the Gregorian date) and call "
-        "verify_dob. Do not mention any appointment or visit before this succeeds."
+        "Ask naturally for the patient's date of birth to confirm identity, e.g. 'Could you tell "
+        "me your date of birth, please?'. Never tell the caller a format and never say "
+        "'YYYY-MM-DD'; they can say it any way they like. Convert it yourself to YYYY-MM-DD "
+        "(Gregorian; if they give a Hijri date, ask for the Gregorian date) and call verify_dob. "
+        "Do not mention any appointment or visit before this succeeds."
     ),
     CallState.NEW_PATIENT_CONSENT: (
         "Explain that no medical file exists for this ID. Ask for verbal consent, under the "
@@ -204,9 +206,10 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "birth and mobile number. Call submit_pdpl_consent with their answer."
     ),
     CallState.NEW_PATIENT_DETAILS: (
-        "Collect the patient's full name, date of birth (YYYY-MM-DD) and Saudi mobile number "
-        "(05XXXXXXXX), one at a time. Call submit_new_patient_details whenever you learn any of "
-        "them; the tool tells you what is still missing."
+        "Collect the patient's full name, date of birth and Saudi mobile number, one at a time, "
+        "asking naturally. Never tell the caller a format. Convert the date yourself to "
+        "YYYY-MM-DD and the mobile to 05XXXXXXXX before calling submit_new_patient_details. "
+        "Call it whenever you learn any of them; the tool tells you what is still missing."
     ),
     CallState.SMS_OTP_CHALLENGE: (
         "A {otp_length}-digit code was sent by SMS to the registered mobile. Ask the caller to "
