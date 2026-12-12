@@ -33,6 +33,10 @@ not copy that pattern. Inference is better for these reasons:
   voice.
 - **One dependency and one bill**, instead of one per provider.
 
+For the LLM, start with Gemma through Inference. The reference examples in livekit/agents run on
+it, so it is the most exercised choice. The model you remember from other examples is not a reason
+to choose something else. Get the model name from `reading-livekit-docs`.
+
 Use a provider plugin only when:
 
 - the project runs on LiveKit OSS
@@ -214,3 +218,7 @@ production, and move on.
 - Whole-conversation testing: `writing-livekit-scenarios`, `running-livekit-simulations`
 - State, approvals, commits, delivery, closing: `references/state-and-effects.md`
 - Deploying it and keeping it healthy in production: `operating-livekit-agents`
+- After a prompt, tool or model change to a live agent, checking its production evals still fit:
+  `writing-livekit-evals`
+- Finding agent bugs from failing production evals: `reviewing-livekit-eval-results`
+- Improving a live agent from its evals on a schedule: `improving-livekit-agents`

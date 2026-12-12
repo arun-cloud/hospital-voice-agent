@@ -1,9 +1,9 @@
-# Core voice orchestration (pinned to the 1.8 line the agent is written against)
-livekit-agents~=1.8.13
-livekit-plugins-deepgram~=1.8.13
-livekit-plugins-openai~=1.8.13
-livekit-plugins-silero~=1.8.13
-livekit-plugins-fishaudio~=1.8.13
+# Core voice orchestration (1.9 line; 1.9.1+ needed for lk CLI credential handoff)
+livekit-agents~=1.9.2
+livekit-plugins-deepgram~=1.9.2
+livekit-plugins-openai~=1.9.2
+livekit-plugins-silero~=1.9.2
+livekit-plugins-fishaudio~=1.9.2
 livekit-plugins-noise-cancellation~=0.3.3
 
 # HTTP client for the C# HIS Gateway integration

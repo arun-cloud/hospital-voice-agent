@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from dotenv import load_dotenv
 
@@ -355,7 +355,17 @@ async def _caller_number(job_ctx: JobContext) -> Optional[str]:
         participant = await asyncio.wait_for(job_ctx.wait_for_participant(), timeout=10)
     except asyncio.TimeoutError:
         return None
-    return participant.attributes.get("sip.phoneNumber") if participant.attributes else None
+    attrs = getattr(participant, "attributes", None)
+    if not isinstance(attrs, Mapping):
+        return None
+
+    number = attrs.get("sip.phoneNumber")
+    if not isinstance(number, str):
+        return None
+
+    cleaned = number.strip()
+    return cleaned or None
+    
 
 
 @server.rtc_session(agent_name="hospital-voice-agent")

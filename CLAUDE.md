@@ -104,4 +104,11 @@ Never commit:
 - patient data
 - credentials
 
+## LiveKit Cloud & MCP Tooling
+
+- **Read-only inspection by default**: Use the LiveKit MCP server (`livekit`) to inspect session transcripts, latency traces, and logs when debugging states 1–7.
+- **Confirm before mutations**: Never deploy agent versions, update secrets, or modify SIP trunks/dispatch rules without explicit user approval.
+- **PII protection in cloud logs**: When analyzing session transcripts or running `lk agent simulate`, redact or avoid echoing mobile numbers and patient IDs in terminal output or commit messages.
+- **State-first debugging**: Cross-reference LiveKit session events/traces with Python worker logs and C# ASP.NET API logs before proposing prompt or code edits.
+
 Use environment variables or local configuration excluded from Git.
