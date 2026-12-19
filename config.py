@@ -201,7 +201,7 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "Do not mention any appointment or visit before this succeeds."
     ),
     CallState.NEW_PATIENT_CONSENT: (
-        "Explain that no medical file exists for this ID. Ask for verbal consent, under the "
+        "Ask for verbal consent, under the "
         "Saudi Personal Data Protection Law, to create a medical file using their name, date of "
         "birth and mobile number. Call submit_pdpl_consent with their answer."
     ),
@@ -451,6 +451,7 @@ def load_notification_config() -> NotificationConfig:
 @dataclass(frozen=True)
 class OperationalLimits:
     max_id_attempts: int = 3          # invalid/unknown ID format -> handoff
+    max_id_not_found: int = 2         # valid ID with no file: 1st -> keypad retry, last -> new patient
     max_dob_attempts: int = 2          # DOB mismatches -> SMS OTP challenge
     max_otp_attempts: int = 3          # OTP mismatches -> handoff
     max_nlu_failures: int = 3          # unparseable answers in a row -> handoff

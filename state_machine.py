@@ -115,6 +115,7 @@ class CallContext:
     id_number: Optional[str] = None
     id_type: Optional[str] = None
     id_attempts: int = 0
+    id_not_found: int = 0  # valid IDs that had no file (separate from id_attempts)
     patient_found: Optional[bool] = None
     patient_id: Optional[str] = None
     mrn: Optional[str] = None
@@ -585,14 +586,29 @@ class HospitalFSM:
         )
 
         if not lookup.get("found"):
+            misses = ctx.id_not_found + 1
+            ctx = ctx.evolve(id_not_found=misses)
+            logger.info(
+                "Session %s: no MRN for id=%s, miss %d", ctx.session_id, mask_id(check.id_number), misses
+            )
+            if misses < LIMITS.max_id_not_found:
+                # First miss: the ID may have been misheard. Re-check it from the keypad.
+                return self._result(
+                    ctx,
+                    "We could not find that ID. Do not say they are a new patient yet. Ask them to type "
+                    "the 10-digit ID on the phone keypad so we can check it once more.",
+                )
             ctx = ctx.evolve(patient_found=False)
-            logger.info("Session %s: no MRN for id=%s", ctx.session_id, mask_id(check.id_number))
+            no_match = "Tell the caller, in one short neutral sentence, that no matching record was found."
             if ctx.intent == CallIntent.BOOK:
-                return self._result(ctx.evolve(state=CallState.NEW_PATIENT_CONSENT))
+                return self._result(
+                    ctx.evolve(state=CallState.NEW_PATIENT_CONSENT),
+                    f"{no_match} Then continue as a new patient.",
+                )
             return self._result(
                 ctx.evolve(state=CallState.CLOSING),
-                "There is no medical file or upcoming booking under this ID. Tell the caller and offer to "
-                "register them and book a new appointment.",
+                f"{no_match} There is no upcoming booking under this ID. Offer to register them and "
+                "book a new appointment.",
             )
 
         patient = lookup.get("patient") or {}

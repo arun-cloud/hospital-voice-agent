@@ -40,6 +40,13 @@ async def start(fsm, intent="book", caller=None):
     return r.ctx
 
 
+async def submit_unknown_id(fsm, ctx, new_id):
+    """An ID with no file: 1st miss asks for the keypad, 2nd (typed) miss moves on."""
+    r = await fsm.handle_turn(ctx, "submit_identifier", id_number=new_id)
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and "keypad" in r.say
+    return await fsm.handle_dtmf(r.ctx, new_id)
+
+
 async def verified(fsm, intent="book", caller=None):
     ctx = await start(fsm, intent, caller)
     ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
@@ -127,8 +134,9 @@ async def test_new_patient_onboarding():
     fsm, gw, _ = build()
     new_id = make_valid_id("2")
     ctx = await start(fsm)
-    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=new_id)).ctx
-    assert ctx.state == CallState.NEW_PATIENT_CONSENT
+    r = await submit_unknown_id(fsm, ctx, new_id)
+    assert r.ctx.state == CallState.NEW_PATIENT_CONSENT and "no matching record" in r.say
+    ctx = r.ctx
     ctx = (await fsm.handle_turn(ctx, "submit_pdpl_consent", consented=True)).ctx
     r = await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="Noura Ali")
     assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "date_of_birth" in r.say
@@ -144,7 +152,7 @@ async def test_new_patient_onboarding():
 async def test_declined_consent_hands_off():
     fsm, _, _ = build()
     ctx = await start(fsm)
-    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=make_valid_id("2"))).ctx
+    ctx = (await submit_unknown_id(fsm, ctx, make_valid_id("2"))).ctx
     ctx = (await fsm.handle_turn(ctx, "submit_pdpl_consent", consented=False)).ctx
     assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
 
@@ -152,10 +160,30 @@ async def test_declined_consent_hands_off():
 async def test_unknown_id_on_cancel_offers_booking():
     fsm, _, _ = build()
     ctx = await start(fsm, intent="cancel")
-    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=make_valid_id("2"))).ctx
-    assert ctx.state == CallState.CLOSING
-    ctx = (await fsm.handle_turn(ctx, "select_language_and_intent", language="en", intent="book")).ctx
+    r = await submit_unknown_id(fsm, ctx, make_valid_id("2"))
+    assert r.ctx.state == CallState.CLOSING and "no matching record" in r.say
+    ctx = (await fsm.handle_turn(r.ctx, "select_language_and_intent", language="en", intent="book")).ctx
     assert ctx.state == CallState.NEW_PATIENT_CONSENT
+
+
+async def test_unknown_id_then_correct_id_on_keypad_verifies_normally():
+    fsm, _, esc = build()
+    ctx = await start(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=make_valid_id("2"))).ctx
+    assert ctx.state == CallState.COLLECT_IDENTIFIER and ctx.patient_found is None
+    ctx = (await fsm.handle_dtmf(ctx, NID)).ctx
+    assert ctx.state == CallState.VERIFY_IDENTITY and ctx.patient_found is True
+    assert esc.events == []
+
+
+async def test_unknown_id_never_hands_off_and_keeps_invalid_id_count_separate():
+    fsm, _, esc = build()
+    ctx = await start(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number="1234567890")).ctx  # bad checksum
+    ctx = (await submit_unknown_id(fsm, ctx, make_valid_id("2"))).ctx
+    assert ctx.state == CallState.CLOSING
+    assert ctx.id_attempts == 1 and ctx.id_not_found == 2
+    assert esc.events == []
 
 
 # --------------------------------------------------------------- booking
