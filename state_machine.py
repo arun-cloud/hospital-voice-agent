@@ -55,6 +55,8 @@ logger = logging.getLogger("state_machine")
 
 SELECT_LANGUAGE_AND_INTENT = "select_language_and_intent"
 SUBMIT_IDENTIFIER = "submit_identifier"
+DECLARE_NEW_PATIENT = "declare_new_patient"
+SUBMIT_PATIENT_STATUS = "submit_patient_status"
 VERIFY_DOB = "verify_dob"
 SUBMIT_PDPL_CONSENT = "submit_pdpl_consent"
 SUBMIT_NEW_PATIENT_DETAILS = "submit_new_patient_details"
@@ -76,7 +78,8 @@ GLOBAL_ACTIONS: frozenset[str] = frozenset({
 
 STATE_ACTIONS: dict[CallState, frozenset[str]] = {
     CallState.GREETING: frozenset({SELECT_LANGUAGE_AND_INTENT}),
-    CallState.COLLECT_IDENTIFIER: frozenset({SUBMIT_IDENTIFIER}),
+    CallState.CHECK_PATIENT_STATUS: frozenset({SUBMIT_PATIENT_STATUS, DECLARE_NEW_PATIENT}),
+    CallState.COLLECT_IDENTIFIER: frozenset({SUBMIT_IDENTIFIER, DECLARE_NEW_PATIENT}),
     CallState.VERIFY_IDENTITY: frozenset({VERIFY_DOB}),
     CallState.NEW_PATIENT_CONSENT: frozenset({SUBMIT_PDPL_CONSENT}),
     CallState.NEW_PATIENT_DETAILS: frozenset({SUBMIT_NEW_PATIENT_DETAILS}),
@@ -91,6 +94,13 @@ STATE_ACTIONS: dict[CallState, frozenset[str]] = {
     CallState.CONFIRM_CANCEL: frozenset({CONFIRM_ACTION}),
     CallState.CLOSING: frozenset({SELECT_LANGUAGE_AND_INTENT, CONFIRM_ACTION}),
 }
+
+
+# States where the agent asks for the patient's own details.
+_PATIENT_DETAIL_STATES: frozenset[CallState] = frozenset({
+    CallState.COLLECT_IDENTIFIER, CallState.VERIFY_IDENTITY,
+    CallState.NEW_PATIENT_CONSENT, CallState.NEW_PATIENT_DETAILS,
+})
 
 
 def allowed_actions(state: CallState) -> frozenset[str]:
@@ -116,6 +126,9 @@ class CallContext:
     id_type: Optional[str] = None
     id_attempts: int = 0
     id_not_found: int = 0  # valid IDs that had no file (separate from id_attempts)
+    declared_new_patient: bool = False  # caller said this is their first visit
+    booking_for_self: Optional[bool] = None  # None = not asked yet; False = for a family member etc.
+    visited_before: Optional[bool] = None  # answer to "have you visited us before?"
     patient_found: Optional[bool] = None
     patient_id: Optional[str] = None
     mrn: Optional[str] = None
@@ -233,6 +246,17 @@ def parse_intent(value: Optional[str]) -> Optional[CallIntent]:
     return _INTENT_ALIASES.get(value.strip().lower())
 
 
+def _group_digits(digits: str) -> str:
+    """'2383823833' -> '2 3 8, 3 8 2, 3 8 3 3' (easy to read back on a call)."""
+    if not digits:
+        return ""
+    chunks = [digits[i:i + 3] for i in range(0, len(digits), 3)]
+    if len(chunks) > 1 and len(chunks[-1]) == 1:
+        last = chunks.pop()
+        chunks[-1] += last
+    return ", ".join(" ".join(chunk) for chunk in chunks)
+
+
 def _parse_option(value: Any, options: tuple[dict[str, Any], ...], id_key: str) -> Optional[dict[str, Any]]:
     """Accept a 1-based option number or the item's id."""
     text = normalize_digits(str(value)) if value is not None else ""
@@ -270,6 +294,68 @@ def speak_time(iso_local: str, language: Optional[str] = "en") -> str:
     return f"{value.strftime('%A')}, {value.day} {value.strftime('%B')}{year} at {clock} {'AM' if value.hour < 12 else 'PM'}"
 
 
+_EN_ONES = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+            "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+            "eighteen", "nineteen")
+_EN_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_EN_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+    "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth",
+    "eighteenth", "nineteenth", "twentieth", "twenty-first", "twenty-second", "twenty-third",
+    "twenty-fourth", "twenty-fifth", "twenty-sixth", "twenty-seventh", "twenty-eighth",
+    "twenty-ninth", "thirtieth", "thirty-first",
+)
+_AR_ORDINALS = (
+    "الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع",
+    "العاشر", "الحادي عشر", "الثاني عشر", "الثالث عشر", "الرابع عشر", "الخامس عشر",
+    "السادس عشر", "السابع عشر", "الثامن عشر", "التاسع عشر", "العشرون", "الحادي والعشرون",
+    "الثاني والعشرون", "الثالث والعشرون", "الرابع والعشرون", "الخامس والعشرون",
+    "السادس والعشرون", "السابع والعشرون", "الثامن والعشرون", "التاسع والعشرون", "الثلاثون",
+    "الحادي والثلاثون",
+)
+
+
+def _en_under_100(n: int) -> str:
+    if n < 20:
+        return _EN_ONES[n]
+    tens, ones = divmod(n, 10)
+    return _EN_TENS[tens] + (f"-{_EN_ONES[ones]}" if ones else "")
+
+
+def _en_year(year: int) -> str:
+    """1984 -> 'nineteen eighty-four', 2005 -> 'two thousand and five', 2012 -> 'twenty twelve'."""
+    if 2000 <= year < 2010:
+        return "two thousand" + (f" and {_EN_ONES[year - 2000]}" if year > 2000 else "")
+    high, low = divmod(year, 100)
+    if low == 0:
+        return f"{_en_under_100(high)} hundred"
+    return f"{_en_under_100(high)} {'oh ' + _EN_ONES[low] if low < 10 else _en_under_100(low)}"
+
+
+def speak_dob(iso_date: str, language: Optional[str] = "en") -> str:
+    """Date of birth in words, for read-back: '1984-01-01' -> 'the first of January,
+    nineteen eighty-four' / 'الأول من يناير عام 1984'. Never digits for day or month."""
+    try:
+        value = datetime.fromisoformat(iso_date[:10]).date()
+    except ValueError:
+        return iso_date
+    if (language or "en").startswith("ar"):
+        return f"{_AR_ORDINALS[value.day - 1]} من {_AR_MONTHS[value.month - 1]} عام {value.year}"
+    return f"the {_EN_ORDINALS[value.day - 1]} of {value.strftime('%B')}, {_en_year(value.year)}"
+
+
+# New-patient fields, in the order they are asked (one per turn).
+_NEW_PATIENT_QUESTIONS: tuple[tuple[str, str], ...] = (
+    ("full_name", "the patient's full name"),
+    ("date_of_birth", "the patient's date of birth"),
+    ("id_number", "the patient's 10-digit National ID, Iqama or Border number (they may also type it "
+                  "on the keypad)"),
+    ("mobile", "a Saudi mobile number for SMS messages"),
+    ("mobile_confirmed", "whether the mobile number you read back is correct (call "
+                         "submit_new_patient_details with mobile_confirmed=true or false)"),
+)
+
+
 # --------------------------------------------------------------------------- #
 # FSM
 # --------------------------------------------------------------------------- #
@@ -291,6 +377,8 @@ class HospitalFSM:
         self._handlers: dict[str, Handler] = {
             SELECT_LANGUAGE_AND_INTENT: self._select_language_and_intent,
             SUBMIT_IDENTIFIER: self._submit_identifier,
+            DECLARE_NEW_PATIENT: self._declare_new_patient,
+            SUBMIT_PATIENT_STATUS: self._submit_patient_status,
             VERIFY_DOB: self._verify_dob,
             SUBMIT_PDPL_CONSENT: self._submit_pdpl_consent,
             SUBMIT_NEW_PATIENT_DETAILS: self._submit_new_patient_details,
@@ -368,6 +456,8 @@ class HospitalFSM:
             return await self.handle_turn(ctx, SELECT_LANGUAGE_AND_INTENT, language=language.value)
         if ctx.state == CallState.COLLECT_IDENTIFIER:
             return await self.handle_turn(ctx, SUBMIT_IDENTIFIER, id_number=digits)
+        if self._expects_new_patient_id(ctx):
+            return await self.handle_turn(ctx, SUBMIT_NEW_PATIENT_DETAILS, id_number=digits)
         if ctx.state == CallState.SMS_OTP_CHALLENGE:
             return await self.handle_turn(ctx, VERIFY_OTP_CODE, code=digits)
         return None
@@ -375,7 +465,7 @@ class HospitalFSM:
     def expected_dtmf_length(self, ctx: CallContext) -> Optional[int]:
         if ctx.state == CallState.GREETING and ctx.language is None:
             return 1
-        if ctx.state == CallState.COLLECT_IDENTIFIER:
+        if ctx.state == CallState.COLLECT_IDENTIFIER or self._expects_new_patient_id(ctx):
             return 10
         if ctx.state == CallState.SMS_OTP_CHALLENGE:
             return LIMITS.otp_length
@@ -405,6 +495,18 @@ class HospitalFSM:
                 "The caller has not chosen a language yet. When they say Arabic or English, or "
                 "speak in one of them, call select_language_and_intent (add the intent if they said it)."
             )
+        elif ctx.state == CallState.COLLECT_IDENTIFIER:
+            if ctx.declared_new_patient:
+                lines.append(
+                    "The caller is a NEW patient. Their ID is needed to open the medical file and check "
+                    "insurance, so say that briefly when you ask for it. Do not ask again whether they "
+                    "have visited before."
+                )
+        elif ctx.state == CallState.NEW_PATIENT_DETAILS:
+            field_name = self._next_new_patient_field(ctx)
+            question = dict(_NEW_PATIENT_QUESTIONS).get(field_name or "")
+            if question:
+                lines.append(f"Next: ask only for {question}.")
         elif ctx.state == CallState.NARROW_CLINICAL_NEED:
             if ctx.recent_visit:
                 rv = ctx.recent_visit
@@ -437,6 +539,13 @@ class HospitalFSM:
         elif ctx.state == CallState.CONFIRM_CANCEL and ctx.target_appointment:
             appt = ctx.target_appointment
             lines.append(f"Appointment: {appt.get('doctor_name') or 'the clinic'}, {speak_time(appt['start_time'], _lang(ctx))}")
+        if ctx.booking_for_self is False and ctx.state in _PATIENT_DETAIL_STATES:
+            lines.append(
+                "The caller is booking for SOMEONE ELSE (e.g. a family member). Ask for the "
+                "PATIENT's details, not the caller's, e.g. 'the patient's date of birth'."
+            )
+        if ctx.state == CallState.CHECK_PATIENT_STATUS and ctx.declared_new_patient:
+            lines.append("The caller already said this is a first visit; do not ask again whether they visited before.")
         allowed = sorted(allowed_actions(ctx.state))
         if allowed:
             lines.append("Tools you may call now: " + ", ".join(allowed))
@@ -511,8 +620,15 @@ class HospitalFSM:
     # ------------------------------------------------------------------- #
 
     async def _select_language_and_intent(
-        self, ctx: CallContext, language: Optional[str] = None, intent: Optional[str] = None, **_: Any
+        self,
+        ctx: CallContext,
+        language: Optional[str] = None,
+        intent: Optional[str] = None,
+        new_patient: Optional[bool] = None,
+        **_: Any,
     ) -> TurnResult:
+        if new_patient:
+            ctx = ctx.evolve(declared_new_patient=True)
         if ctx.language is None:
             parsed_language = parse_language(language)
             if parsed_language is None:
@@ -541,7 +657,50 @@ class HospitalFSM:
                 ctx.evolve(state=CallState.CLOSING),
                 "There is no medical file or booking under this ID. Offer to book a new appointment instead.",
             )
+        if ctx.intent == CallIntent.BOOK and not self._patient_status_known(ctx):
+            return self._result(ctx.evolve(state=CallState.CHECK_PATIENT_STATUS))
+        return self._after_patient_status(ctx)
+
+    def _after_patient_status(self, ctx: CallContext) -> TurnResult:
+        """First visit (booking) -> open a new file; otherwise ask for the ID."""
+        if ctx.declared_new_patient and ctx.intent == CallIntent.BOOK:
+            return self._result(ctx.evolve(state=CallState.NEW_PATIENT_CONSENT))
         return self._result(ctx.evolve(state=CallState.COLLECT_IDENTIFIER))
+
+    @staticmethod
+    def _patient_status_known(ctx: CallContext) -> bool:
+        return ctx.booking_for_self is not None and (ctx.visited_before is not None or ctx.declared_new_patient)
+
+    # ------------------------------------------------------------------- #
+    # CHECK_PATIENT_STATUS (booking only)
+    # ------------------------------------------------------------------- #
+
+    async def _submit_patient_status(
+        self,
+        ctx: CallContext,
+        for_self: Optional[bool] = None,
+        visited_before: Optional[bool] = None,
+        **_: Any,
+    ) -> TurnResult:
+        if for_self is None and visited_before is None:
+            return await self._nlu_failure(ctx, "Answer not understood. Ask the question again.")
+        if for_self is not None:
+            ctx = ctx.evolve(booking_for_self=bool(for_self))
+        if visited_before is not None:
+            ctx = ctx.evolve(visited_before=bool(visited_before))
+            if not visited_before:
+                ctx = ctx.evolve(declared_new_patient=True)
+        ctx = ctx.evolve(nlu_failures=0)
+        logger.info(
+            "Session %s: patient status for_self=%s visited_before=%s",
+            ctx.session_id, ctx.booking_for_self, ctx.visited_before,
+        )
+        if ctx.booking_for_self is None:
+            return self._result(ctx, "Still missing: is the appointment for the caller or for someone else?")
+        if not self._patient_status_known(ctx):
+            question = "Have you visited us before?" if ctx.booking_for_self else "Has the patient visited us before?"
+            return self._result(ctx, f"Still missing: ask '{question}'")
+        return self._after_patient_status(ctx)
 
     @staticmethod
     def _reset_transaction(ctx: CallContext) -> CallContext:
@@ -557,33 +716,71 @@ class HospitalFSM:
     # COLLECT_IDENTIFIER
     # ------------------------------------------------------------------- #
 
-    async def _submit_identifier(self, ctx: CallContext, id_number: str = "", **_: Any) -> TurnResult:
-        check = validate_saudi_id(id_number)
-        if not check.ok:
-            attempts = ctx.id_attempts + 1
-            ctx = ctx.evolve(id_attempts=attempts)
-            logger.info("Session %s: ID rejected locally (%s), attempt %d", ctx.session_id, check.error, attempts)
-            if attempts >= LIMITS.max_id_attempts:
-                return await self._handoff(
-                    ctx,
-                    EscalationSignal.for_reason(EscalationReason.ID_VALIDATION_FAILED, f"{attempts} invalid IDs"),
-                    "The ID could not be validated.",
-                )
-            reason = {
-                "length": "It must be exactly 10 digits.",
-                "prefix": "It must start with 1 (National ID), 2 (Iqama), or 3/4 (Border number).",
-                "checksum": "One of the digits seems wrong.",
-            }.get(check.error or "", "")
-            return self._result(ctx, f"That ID is not valid. {reason} Ask them to repeat it slowly or type it.")
+    async def _invalid_id(self, ctx: CallContext, check: Any) -> TurnResult:
+        """A locally invalid ID: read back what was heard; the last try asks for it
+        slowly; after max_id_attempts, hand off. Used by both ID steps."""
+        attempts = ctx.id_attempts + 1
+        ctx = ctx.evolve(id_attempts=attempts)
+        logger.info("Session %s: ID rejected locally (%s), attempt %d", ctx.session_id, check.error, attempts)
+        if attempts >= LIMITS.max_id_attempts:
+            return await self._handoff(
+                ctx,
+                EscalationSignal.for_reason(EscalationReason.ID_VALIDATION_FAILED, f"{attempts} invalid IDs"),
+                "The ID could not be validated.",
+            )
+        reason = {
+            "length": "It must be exactly 10 digits.",
+            "prefix": "It must start with 1 (National ID), 2 (Iqama), or 3/4 (Border number).",
+            "checksum": "One of the digits seems wrong.",
+        }.get(check.error or "", "")
+        heard = _group_digits(check.id_number)
+        readback = (
+            f" Read back what you heard, in groups, so they can spot the wrong digit: {heard}."
+            if heard else ""
+        )
+        if attempts == LIMITS.max_id_attempts - 1:
+            ask = (
+                "This is the last try. Ask them to say it slowly, three digits at a time, or to "
+                "type it on the phone keypad."
+            )
+        else:
+            ask = "Ask them to repeat it slowly or type it."
+        return self._result(ctx, f"That ID is not valid. {reason}{readback} {ask}")
 
+    async def _lookup_id(self, ctx: CallContext, check: Any) -> tuple[CallContext, dict[str, Any]]:
+        """Store a valid ID, look it up, and set coverage / payment mode."""
         ctx = ctx.evolve(id_number=check.id_number, id_type=check.id_type.value if check.id_type else None, nlu_failures=0)
         lookup = await self._gw.lookup_patient_and_eligibility(check.id_number)
-        coverage = lookup.get("coverage") or {}
-        inforce = coverage.get("inforce")
+        inforce = (lookup.get("coverage") or {}).get("inforce")
         ctx = ctx.evolve(
             coverage_inforce=inforce,
             payment_mode=PaymentMode.INSURANCE if inforce else PaymentMode.CASH,
         )
+        return ctx, lookup
+
+    @staticmethod
+    def _apply_patient_record(ctx: CallContext, lookup: dict[str, Any]) -> CallContext:
+        """Load an existing file into the context (not yet verified)."""
+        patient = lookup.get("patient") or {}
+        mobile_on_file = normalize_saudi_mobile(patient.get("mobile") or "") if patient.get("mobile") else None
+        return ctx.evolve(
+            patient_found=True,
+            declared_new_patient=False,
+            patient_id=patient.get("patient_id") or None,
+            mrn=patient.get("mrn") or None,
+            patient_name=patient.get("full_name") or None,
+            mobile_on_file=mobile_on_file,
+            dob_on_file=patient.get("date_of_birth"),
+            recent_visit=lookup.get("recent_visit"),
+            # Caller-ID match is recorded for audit only: DOB is still mandatory.
+            ani_matches_file=bool(ctx.caller_number and mobile_on_file and ctx.caller_number == mobile_on_file),
+        )
+
+    async def _submit_identifier(self, ctx: CallContext, id_number: str = "", **_: Any) -> TurnResult:
+        check = validate_saudi_id(id_number)
+        if not check.ok:
+            return await self._invalid_id(ctx, check)
+        ctx, lookup = await self._lookup_id(ctx, check)
 
         if not lookup.get("found"):
             misses = ctx.id_not_found + 1
@@ -591,14 +788,20 @@ class HospitalFSM:
             logger.info(
                 "Session %s: no MRN for id=%s, miss %d", ctx.session_id, mask_id(check.id_number), misses
             )
-            if misses < LIMITS.max_id_not_found:
+            if misses < LIMITS.max_id_not_found and not ctx.declared_new_patient:
                 # First miss: the ID may have been misheard. Re-check it from the keypad.
+                # Skipped when the caller already told us this is their first visit.
                 return self._result(
                     ctx,
                     "We could not find that ID. Do not say they are a new patient yet. Ask them to type "
                     "the 10-digit ID on the phone keypad so we can check it once more.",
                 )
             ctx = ctx.evolve(patient_found=False)
+            if ctx.declared_new_patient and ctx.intent == CallIntent.BOOK:
+                return self._result(
+                    ctx.evolve(state=CallState.NEW_PATIENT_CONSENT),
+                    "Thank them. Continue opening their new file.",
+                )
             no_match = "Tell the caller, in one short neutral sentence, that no matching record was found."
             if ctx.intent == CallIntent.BOOK:
                 return self._result(
@@ -611,24 +814,31 @@ class HospitalFSM:
                 "book a new appointment.",
             )
 
-        patient = lookup.get("patient") or {}
-        mobile_on_file = normalize_saudi_mobile(patient.get("mobile") or "") if patient.get("mobile") else None
-        ctx = ctx.evolve(
-            patient_found=True,
-            patient_id=patient.get("patient_id") or None,
-            mrn=patient.get("mrn") or None,
-            patient_name=patient.get("full_name") or None,
-            mobile_on_file=mobile_on_file,
-            dob_on_file=patient.get("date_of_birth"),
-            recent_visit=lookup.get("recent_visit"),
-            # Caller-ID match is recorded for audit only: DOB is still mandatory.
-            ani_matches_file=bool(ctx.caller_number and mobile_on_file and ctx.caller_number == mobile_on_file),
-        )
+        if ctx.declared_new_patient:
+            # They thought they were new, but a file exists: use it and verify as usual.
+            logger.info("Session %s: declared new patient already has a file", ctx.session_id)
+        ctx = self._apply_patient_record(ctx, lookup)
         if not ctx.dob_on_file:
             # Cannot do the DOB check against an empty record: fall back to the OTP challenge.
             logger.info("Session %s: no DOB on file; using SMS OTP challenge", ctx.session_id)
             return await self._start_otp(ctx, ctx.mobile_on_file, OtpPurpose.VERIFY_EXISTING)
         return self._result(ctx.evolve(state=CallState.VERIFY_IDENTITY))
+
+    async def _declare_new_patient(self, ctx: CallContext, **_: Any) -> TurnResult:
+        """Caller says this is their first visit / they are a new patient.
+        Booking: switch to the new-file path (the ID is asked there, after name
+        and DOB). Reschedule/cancel: stay at the ID step but skip the keypad
+        re-check, since a new patient is unlikely to have a file."""
+        logger.info("Session %s: caller declared new patient", ctx.session_id)
+        ctx = ctx.evolve(declared_new_patient=True, visited_before=False, nlu_failures=0)
+        if ctx.intent != CallIntent.BOOK:
+            return self._result(ctx, "Noted: first visit.")
+        if ctx.booking_for_self is None:
+            return self._result(
+                ctx.evolve(state=CallState.CHECK_PATIENT_STATUS),
+                "Noted: first visit. Still missing: is the appointment for the caller or for someone else?",
+            )
+        return self._result(ctx.evolve(state=CallState.NEW_PATIENT_CONSENT), "Noted: first visit.")
 
     # ------------------------------------------------------------------- #
     # VERIFY_IDENTITY
@@ -649,7 +859,9 @@ class HospitalFSM:
             return await self._start_otp(ctx, ctx.mobile_on_file, OtpPurpose.VERIFY_EXISTING)
         return self._result(ctx, "That date of birth does not match our records. Ask them to try once more.")
 
-    async def _start_otp(self, ctx: CallContext, mobile: Optional[str], purpose: OtpPurpose) -> TurnResult:
+    async def _start_otp(
+        self, ctx: CallContext, mobile: Optional[str], purpose: OtpPurpose, prefix: str = ""
+    ) -> TurnResult:
         if not mobile:
             return await self._handoff(
                 ctx,
@@ -669,7 +881,7 @@ class HospitalFSM:
             if purpose == OtpPurpose.VERIFY_EXISTING
             else "A verification code was sent by SMS to the mobile number they gave."
         )
-        return self._result(ctx, note)
+        return self._result(ctx, f"{prefix} {note}".strip())
 
     # ------------------------------------------------------------------- #
     # New patient: consent, details, OTP
@@ -685,38 +897,107 @@ class HospitalFSM:
         logger.info("Session %s: PDPL consent given", ctx.session_id)
         return self._result(ctx.evolve(pdpl_consent=True, state=CallState.NEW_PATIENT_DETAILS, nlu_failures=0))
 
+    @staticmethod
+    def _next_new_patient_field(ctx: CallContext) -> Optional[str]:
+        """The next new-patient field to ask for, in the agreed order:
+        name -> DOB -> ID (skipped if already known) -> mobile -> mobile read-back."""
+        details = ctx.new_patient
+        for name, _question in _NEW_PATIENT_QUESTIONS:
+            if name == "id_number":
+                if not ctx.id_number:
+                    return name
+            elif name not in details:
+                return name
+        return None
+
+    def _expects_new_patient_id(self, ctx: CallContext) -> bool:
+        return ctx.state == CallState.NEW_PATIENT_DETAILS and self._next_new_patient_field(ctx) == "id_number"
+
     async def _submit_new_patient_details(
         self,
         ctx: CallContext,
         full_name: Optional[str] = None,
         date_of_birth: Optional[str] = None,
+        id_number: Optional[str] = None,
         mobile: Optional[str] = None,
+        mobile_confirmed: Optional[bool] = None,
         **_: Any,
     ) -> TurnResult:
         details = dict(ctx.new_patient)
-        problems = []
+        notes: list[str] = []
+        problems: list[str] = []
         if full_name and full_name.strip():
             details["full_name"] = " ".join(full_name.split())
+            notes.append(
+                f"Read the name back to check it: {details['full_name']}. If the name sounds unusual, "
+                "ask them to spell it, then call this tool again with the corrected name."
+            )
         if date_of_birth:
             dob = parse_dob(date_of_birth)
             if dob:
                 details["date_of_birth"] = dob.isoformat()
+                notes.append(
+                    f"Read the date of birth back in words, exactly like this: "
+                    f"'{speak_dob(dob.isoformat(), _lang(ctx))}'. Never say it as numbers."
+                )
             else:
                 problems.append("the date of birth was not a valid date")
+        previous_mobile = details.get("mobile")
         if mobile:
             normalized = normalize_saudi_mobile(mobile)
-            if normalized:
-                details["mobile"] = normalized
-            else:
+            if not normalized:
                 problems.append("the mobile must be a Saudi number like 05XXXXXXXX")
+            elif normalized != previous_mobile:
+                # A new number must be read back before any SMS is sent.
+                details["mobile"] = normalized
+                details.pop("mobile_confirmed", None)
+                notes.append(
+                    f"Read the mobile number back in groups: {_group_digits(normalized)}. "
+                    "Ask if it is correct."
+                )
+                mobile_confirmed = None
+        if mobile_confirmed is not None and details.get("mobile"):
+            if mobile_confirmed:
+                details["mobile_confirmed"] = "yes"
+            else:
+                details.pop("mobile", None)
+                details.pop("mobile_confirmed", None)
+                notes.append("Apologise and ask for the correct mobile number.")
         ctx = ctx.evolve(new_patient=details)
         if problems:
             return await self._nlu_failure(ctx, "Please re-check: " + "; ".join(problems) + ".")
 
-        missing = [k for k in ("full_name", "date_of_birth", "mobile") if k not in details]
-        if missing:
-            return self._result(ctx.evolve(nlu_failures=0), "Still needed: " + ", ".join(missing) + ".")
-        return await self._start_otp(ctx.evolve(nlu_failures=0), details["mobile"], OtpPurpose.REGISTER_NEW)
+        if id_number:
+            check = validate_saudi_id(id_number)
+            if not check.ok:
+                return await self._invalid_id(ctx, check)
+            ctx, lookup = await self._lookup_id(ctx, check)
+            if lookup.get("found"):
+                return await self._new_patient_has_file(ctx, lookup)
+            ctx = ctx.evolve(patient_found=False)
+            logger.info("Session %s: no file for new patient id=%s", ctx.session_id, mask_id(check.id_number))
+            notes.append("Thank them for the ID.")
+
+        ctx = ctx.evolve(nlu_failures=0)
+        note = " ".join(notes)
+        if self._next_new_patient_field(ctx) is None:
+            return await self._start_otp(ctx, details["mobile"], OtpPurpose.REGISTER_NEW, note)
+        return self._result(ctx, note)
+
+    async def _new_patient_has_file(self, ctx: CallContext, lookup: dict[str, Any]) -> TurnResult:
+        """The 'new' patient's ID already has a file: use it, never open a second one.
+        DOB given and matching -> verified. DOB not matching or none on file -> SMS
+        code to the mobile on file. DOB not asked yet -> the normal DOB check."""
+        given_dob = ctx.new_patient.get("date_of_birth")
+        ctx = self._apply_patient_record(ctx, lookup).evolve(new_patient={}, nlu_failures=0)
+        logger.info("Session %s: new-patient ID already has a file; using it", ctx.session_id)
+        found = "A medical file already exists under this ID, so do not open a new one."
+        if not given_dob:
+            return self._result(ctx.evolve(state=CallState.VERIFY_IDENTITY), found)
+        if ctx.dob_on_file and given_dob == ctx.dob_on_file[:10]:
+            logger.info("Session %s: identity verified by DOB on existing file", ctx.session_id)
+            return await self._route_verified(ctx.evolve(is_verified=True), f"{found} Tell the caller briefly.")
+        return await self._start_otp(ctx, ctx.mobile_on_file, OtpPurpose.VERIFY_EXISTING, found)
 
     async def _verify_otp_code(self, ctx: CallContext, code: str = "", **_: Any) -> TurnResult:
         digits = normalize_digits(code)
@@ -765,8 +1046,8 @@ class HospitalFSM:
     # Verified routing
     # ------------------------------------------------------------------- #
 
-    async def _route_verified(self, ctx: CallContext) -> TurnResult:
-        verified = self._verified_note(ctx)
+    async def _route_verified(self, ctx: CallContext, prefix: str = "") -> TurnResult:
+        verified = f"{prefix} {self._verified_note(ctx)}".strip()
         if ctx.intent == CallIntent.BOOK:
             if not ctx.departments:
                 ctx = ctx.evolve(departments=tuple(await self._gw.list_departments()))

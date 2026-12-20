@@ -36,6 +36,9 @@ def build(**patient_overrides):
 async def start(fsm, intent="book", caller=None):
     ctx = new_call_context("s1", caller_number=caller)
     r = await fsm.handle_turn(ctx, "select_language_and_intent", language="en", intent=intent)
+    if intent == "book":
+        assert r.ctx.state == CallState.CHECK_PATIENT_STATUS
+        r = await fsm.handle_turn(r.ctx, "submit_patient_status", for_self=True, visited_before=True)
     assert r.ctx.state == CallState.COLLECT_IDENTIFIER
     return r.ctx
 
@@ -139,14 +142,233 @@ async def test_new_patient_onboarding():
     ctx = r.ctx
     ctx = (await fsm.handle_turn(ctx, "submit_pdpl_consent", consented=True)).ctx
     r = await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="Noura Ali")
-    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "date_of_birth" in r.say
-    ctx = (await fsm.handle_turn(r.ctx, "submit_new_patient_details", date_of_birth="1995-02-03", mobile="+966501112222")).ctx
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "date of birth" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", date_of_birth="1995-02-03")
+    # ID is already known from the lookup, so it is not asked again.
+    assert "Next: ask only for a Saudi mobile" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile="+966501112222")
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "0 5 0, 1 1 1, 2 2 2 2" in r.say
+    ctx = (await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile_confirmed=True)).ctx
     assert ctx.state == CallState.SMS_OTP_CHALLENGE
     ctx = (await fsm.handle_turn(ctx, "verify_otp_code", code="1234")).ctx
     created = [c[1] for c in gw.calls if c[0] == "create_patient"][0]
     assert created["mobile"] == "0501112222" and created["pdpl_consent"] is True
     assert ctx.mrn == "MRN-NEW" and ctx.is_verified
     assert ctx.state == CallState.NARROW_CLINICAL_NEED
+
+
+async def _at_status(fsm, **kw):
+    ctx = new_call_context("s1")
+    r = await fsm.handle_turn(ctx, "select_language_and_intent", language="en", intent="book", **kw)
+    assert r.ctx.state == CallState.CHECK_PATIENT_STATUS
+    return r.ctx
+
+
+async def test_book_asks_for_whom_then_visited_before():
+    fsm, _, _ = build()
+    ctx = await _at_status(fsm)
+    text = fsm.describe(ctx)
+    assert "for you, or for someone else" in text and "visited us before" in text
+    assert "submit_patient_status" in text and "submit_identifier" not in text
+    r = await fsm.handle_turn(ctx, "submit_patient_status", for_self=True)
+    assert r.ctx.state == CallState.CHECK_PATIENT_STATUS and "visited us before" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_patient_status", visited_before=True)
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and not r.ctx.declared_new_patient
+
+
+async def test_status_answers_in_either_order():
+    fsm, _, _ = build()
+    ctx = await _at_status(fsm)
+    r = await fsm.handle_turn(ctx, "submit_patient_status", visited_before=True)
+    assert r.ctx.state == CallState.CHECK_PATIENT_STATUS and "someone else" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_patient_status", for_self=True)
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER
+
+
+async def test_first_visit_marks_new_patient():
+    fsm, _, _ = build()
+    ctx = await _at_status(fsm)
+    r = await fsm.handle_turn(ctx, "submit_patient_status", for_self=True, visited_before=False)
+    # First visit goes straight to opening a file; the ID is asked later.
+    assert r.ctx.state == CallState.NEW_PATIENT_CONSENT and r.ctx.declared_new_patient
+    assert "Welcome, we're glad you chose us" in r.say
+
+
+async def test_booking_for_someone_else_asks_for_patient_details():
+    fsm, _, _ = build()
+    ctx = await _at_status(fsm)
+    r = await fsm.handle_turn(ctx, "submit_patient_status", for_self=False)
+    assert "Has the patient visited" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_patient_status", visited_before=True)
+    assert r.ctx.booking_for_self is False
+    assert "SOMEONE ELSE" in fsm.describe(r.ctx)
+    ctx = (await fsm.handle_turn(r.ctx, "submit_identifier", id_number=NID)).ctx
+    assert ctx.state == CallState.VERIFY_IDENTITY and "SOMEONE ELSE" in fsm.describe(ctx)
+
+
+async def test_empty_status_counts_as_unclear():
+    fsm, _, _ = build()
+    ctx = await _at_status(fsm)
+    r = await fsm.handle_turn(ctx, "submit_patient_status")
+    assert r.ctx.state == CallState.CHECK_PATIENT_STATUS and r.ctx.nlu_failures == 1
+
+
+async def test_reschedule_and_cancel_skip_status_question():
+    fsm, _, _ = build()
+    for intent in ("reschedule", "cancel"):
+        r = await fsm.handle_turn(new_call_context("s1"), "select_language_and_intent", language="en", intent=intent)
+        assert r.ctx.state == CallState.COLLECT_IDENTIFIER
+
+
+async def test_declared_new_patient_skips_keypad_recheck():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "declare_new_patient")
+    # Booking: "I'm a new patient" at the ID step switches to the new-file path.
+    assert r.ctx.state == CallState.NEW_PATIENT_CONSENT and r.ctx.declared_new_patient
+
+
+async def test_declared_new_patient_on_cancel_skips_keypad_recheck():
+    fsm, _, _ = build()
+    ctx = await start(fsm, intent="cancel")
+    r = await fsm.handle_turn(ctx, "declare_new_patient")
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and r.ctx.declared_new_patient
+    assert "NEW patient" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_identifier", id_number=make_valid_id("2"))
+    assert r.ctx.state == CallState.CLOSING and "keypad" not in r.say
+
+
+async def test_new_patient_flag_at_greeting():
+    fsm, _, _ = build()
+    ctx = new_call_context("s1")
+    ctx = (await fsm.handle_turn(
+        ctx, "select_language_and_intent", language="en", intent="book", new_patient=True
+    )).ctx
+    # Already said first visit: only "for whom?" is still asked.
+    assert ctx.state == CallState.CHECK_PATIENT_STATUS and ctx.declared_new_patient
+    assert "do not ask again whether they visited before" in fsm.describe(ctx)
+    ctx = (await fsm.handle_turn(ctx, "submit_patient_status", for_self=True)).ctx
+    assert ctx.state == CallState.NEW_PATIENT_CONSENT
+
+
+async def test_declared_new_patient_with_existing_file_verifies_normally():
+    fsm, _, _ = build()
+    ctx = await start(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "declare_new_patient")).ctx
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
+    assert ctx.state == CallState.VERIFY_IDENTITY and not ctx.declared_new_patient
+
+
+# --------------------------------------------------------------- new patient: name, DOB, ID, mobile
+
+async def _new_patient_details(fsm, for_self=True):
+    ctx = await _at_status(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_patient_status", for_self=for_self, visited_before=False)).ctx
+    r = await fsm.handle_turn(ctx, "submit_pdpl_consent", consented=True)
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS
+    assert "Next: ask only for the patient's full name" in r.say
+    return r.ctx
+
+
+async def test_new_patient_asks_name_dob_id_mobile_in_order():
+    fsm, gw, _ = build()
+    new_id = make_valid_id("2")
+    ctx = await _new_patient_details(fsm)
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="  John   Doe ")
+    assert "Read the name back" in r.say and "John Doe" in r.say and "spell" in r.say
+    assert "Next: ask only for the patient's date of birth" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", date_of_birth="1984-01-01")
+    assert "the first of January, nineteen eighty-four" in r.say and "1984-01-01" not in r.say
+    assert "Next: ask only for the patient's 10-digit" in r.say
+    assert fsm.expected_dtmf_length(r.ctx) == 10
+    r = await fsm.handle_dtmf(r.ctx, new_id)  # typed on the keypad
+    assert r.ctx.id_number == new_id and r.ctx.patient_found is False
+    assert "Next: ask only for a Saudi mobile" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile="0501112222")
+    assert "Ask if it is correct" in r.say
+    assert not any(c[0] == "send_otp" for c in gw.calls)  # no SMS before the read-back
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile_confirmed=True)
+    assert r.ctx.state == CallState.SMS_OTP_CHALLENGE and ("send_otp", "0501112222") in gw.calls
+    ctx = (await fsm.handle_turn(r.ctx, "verify_otp_code", code="1234")).ctx
+    created = [c[1] for c in gw.calls if c[0] == "create_patient"][0]
+    assert created == {
+        "full_name": "John Doe", "date_of_birth": "1984-01-01", "mobile": "0501112222",
+        "national_id": new_id, "id_type": ctx.id_type, "pdpl_consent": True,
+    }
+    assert ctx.is_verified and ctx.state == CallState.NARROW_CLINICAL_NEED
+
+
+async def test_new_patient_mobile_must_be_read_back_before_sms():
+    fsm, gw, _ = build()
+    ctx = await _new_patient_details(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="John Doe")).ctx
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", date_of_birth="1984-01-01")).ctx
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", id_number=make_valid_id("2"))).ctx
+    # A confirmation sent together with a new number does not count: it was not read back yet.
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="0501112222", mobile_confirmed=True)
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "mobile_confirmed" not in r.ctx.new_patient
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile_confirmed=False)
+    assert "correct mobile number" in r.say and "mobile" not in r.ctx.new_patient
+    assert not any(c[0] == "send_otp" for c in gw.calls)
+
+
+async def test_new_patient_invalid_id_reads_back_and_stays():
+    fsm, _, _ = build()
+    ctx = await _new_patient_details(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="John Doe")).ctx
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", date_of_birth="1984-01-01")).ctx
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", id_number="2383823833")  # bad checksum
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "2 3 8, 3 8 2, 3 8 3 3" in r.say
+    assert r.ctx.id_attempts == 1 and r.ctx.new_patient["full_name"] == "John Doe"
+
+
+async def test_new_patient_id_with_file_and_matching_dob_uses_that_file():
+    fsm, gw, _ = build()
+    ctx = await _new_patient_details(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="Test Patient")).ctx
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", date_of_birth="1990-04-12")).ctx
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", id_number=NID)
+    assert r.ctx.is_verified and r.ctx.mrn == "MRN1" and "do not open a new one" in r.say
+    assert r.ctx.state == CallState.NARROW_CLINICAL_NEED
+    assert not any(c[0] in ("create_patient", "send_otp") for c in gw.calls)
+
+
+async def test_new_patient_id_with_file_and_wrong_dob_sends_code_to_file_mobile():
+    fsm, gw, _ = build()
+    ctx = await _new_patient_details(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="Test Patient")).ctx
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", date_of_birth="1991-01-01")).ctx
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", id_number=NID)
+    assert r.ctx.state == CallState.SMS_OTP_CHALLENGE and not r.ctx.is_verified
+    assert ("send_otp", MOBILE) in gw.calls
+    ctx = (await fsm.handle_turn(r.ctx, "verify_otp_code", code="1234")).ctx
+    assert ctx.is_verified and ctx.mrn == "MRN1"
+    assert not any(c[0] == "create_patient" for c in gw.calls)
+
+
+async def test_new_patient_for_someone_else_asks_patient_details():
+    fsm, _, _ = build()
+    ctx = await _new_patient_details(fsm, for_self=False)
+    assert "SOMEONE ELSE" in fsm.describe(ctx)
+
+
+async def test_speak_dob_in_words():
+    from state_machine import speak_dob
+    assert speak_dob("1984-01-01") == "the first of January, nineteen eighty-four"
+    assert speak_dob("2005-11-23") == "the twenty-third of November, two thousand and five"
+    assert speak_dob("2012-03-31") == "the thirty-first of March, twenty twelve"
+    assert speak_dob("1900-07-02") == "the second of July, nineteen hundred"
+    assert speak_dob("1984-01-01", "ar") == "الأول من يناير عام 1984"
+
+
+async def test_invalid_id_reads_back_digits_and_last_try_asks_slowly():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "submit_identifier", id_number="2383823833")  # bad checksum
+    assert "2 3 8, 3 8 2, 3 8 3 3" in r.say and "last try" not in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_identifier", id_number="2383823833")
+    assert "last try" in r.say and "three digits at a time" in r.say
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER
 
 
 async def test_declined_consent_hands_off():

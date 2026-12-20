@@ -54,6 +54,7 @@ from config import (
     GREETING_INSTRUCTIONS,
     GREETING_STT_LANGUAGE,
     HOSPITAL_NAME,
+    HOSPITAL_NAME_AR,
     LLM_SETTINGS,
     STT_KEYTERMS_AR,
     STT_KEYTERMS_EN,
@@ -179,15 +180,22 @@ class HospitalAgent(Agent):
 
     @function_tool()
     async def select_language_and_intent(
-        self, run_ctx: RunContext, language: str, intent: Optional[str] = None
+        self,
+        run_ctx: RunContext,
+        language: str,
+        intent: Optional[str] = None,
+        new_patient: Optional[bool] = None,
     ) -> str:
         """Record the caller's language and, if they said it, what they want.
 
         Args:
             language: "ar" for Arabic or "en" for English (the language the caller chose or is speaking).
             intent: "book", "reschedule" or "cancel" if the caller said what they want; otherwise omit.
+            new_patient: true only if the caller already said this is their first visit; otherwise omit.
         """
-        return await self.act("select_language_and_intent", language=language, intent=intent)
+        return await self.act(
+            "select_language_and_intent", language=language, intent=intent, new_patient=new_patient
+        )
 
     @function_tool()
     async def submit_identifier(self, run_ctx: RunContext, id_number: str) -> str:
@@ -197,6 +205,27 @@ class HospitalAgent(Agent):
             id_number: The digits exactly as spoken (Arabic or Western digits are both fine).
         """
         return await self.act("submit_identifier", id_number=id_number)
+
+    @function_tool()
+    async def submit_patient_status(
+        self,
+        run_ctx: RunContext,
+        for_self: Optional[bool] = None,
+        visited_before: Optional[bool] = None,
+    ) -> str:
+        """Record who the appointment is for and whether the patient has visited before.
+        Call it after each answer; pass only what the caller has said.
+
+        Args:
+            for_self: true if the appointment is for the caller, false if for someone else (e.g. a family member).
+            visited_before: true if the patient has visited the hospital before, false if this is their first visit.
+        """
+        return await self.act("submit_patient_status", for_self=for_self, visited_before=visited_before)
+
+    @function_tool()
+    async def declare_new_patient(self, run_ctx: RunContext) -> str:
+        """The caller says this is their first visit to the hospital or that they are a new patient."""
+        return await self.act("declare_new_patient")
 
     @function_tool()
     async def verify_dob(self, run_ctx: RunContext, date_of_birth: str) -> str:
@@ -222,17 +251,22 @@ class HospitalAgent(Agent):
         run_ctx: RunContext,
         full_name: Optional[str] = None,
         date_of_birth: Optional[str] = None,
+        id_number: Optional[str] = None,
         mobile: Optional[str] = None,
+        mobile_confirmed: Optional[bool] = None,
     ) -> str:
-        """Submit any new-patient details the caller has given so far.
+        """Submit the new-patient detail the caller just gave (one per turn is normal).
 
         Args:
             full_name: Patient's full name.
             date_of_birth: Gregorian date as YYYY-MM-DD.
+            id_number: 10-digit National ID, Iqama or Border number, digits exactly as heard.
             mobile: Saudi mobile number, e.g. 05XXXXXXXX.
+            mobile_confirmed: true or false after you read the mobile number back; otherwise omit.
         """
         return await self.act(
-            "submit_new_patient_details", full_name=full_name, date_of_birth=date_of_birth, mobile=mobile
+            "submit_new_patient_details", full_name=full_name, date_of_birth=date_of_birth,
+            id_number=id_number, mobile=mobile, mobile_confirmed=mobile_confirmed,
         )
 
     @function_tool()
@@ -490,7 +524,10 @@ async def entrypoint(job_ctx: JobContext) -> None:
         room=job_ctx.room,
         room_input_options=RoomInputOptions(noise_cancellation=noise_cancellation.BVC()),
     )
-    session.say(BILINGUAL_GREETING.format(hospital_name=HOSPITAL_NAME), allow_interruptions=True)
+    session.say(
+        BILINGUAL_GREETING.format(hospital_name=HOSPITAL_NAME, hospital_name_ar=HOSPITAL_NAME_AR),
+        allow_interruptions=True,
+    )
 
 
 if __name__ == "__main__":

@@ -29,8 +29,15 @@ async def test_tools_follow_state():
     assert "select_slot" not in tool_names(agent)
 
     await agent.select_language_and_intent(None, language="en", intent="book")
+    assert agent.call.ctx.state == CallState.CHECK_PATIENT_STATUS
+    assert "submit_patient_status" in tool_names(agent)
+    assert "submit_identifier" not in tool_names(agent)
+    assert "CURRENT STEP: CHECK_PATIENT_STATUS" in agent.instructions
+
+    await agent.submit_patient_status(None, for_self=True, visited_before=True)
     assert agent.call.ctx.state == CallState.COLLECT_IDENTIFIER
     assert "submit_identifier" in tool_names(agent)
+    assert "declare_new_patient" in tool_names(agent)
     assert "verify_dob" not in tool_names(agent)
     assert "CURRENT STEP: COLLECT_IDENTIFIER" in agent.instructions
 
@@ -47,3 +54,21 @@ async def test_terminal_state_removes_all_but_nothing_tools():
     assert agent.call.ctx.state == CallState.EMERGENCY_ESCALATION
     assert tool_names(agent) == []
     assert agent._ending
+
+
+async def test_new_patient_path_exposes_details_tool_with_id_and_mobile_check():
+    gw = FakeGateway()
+    agent = HospitalAgent(HospitalCallSession(gw))
+    await agent.on_enter()
+    await agent.select_language_and_intent(None, language="en", intent="book")
+    await agent.submit_patient_status(None, for_self=True, visited_before=False)
+    assert agent.call.ctx.state == CallState.NEW_PATIENT_CONSENT
+    assert tool_names(agent).count("submit_pdpl_consent") == 1 and "submit_identifier" not in tool_names(agent)
+    await agent.submit_pdpl_consent(None, consented=True)
+    assert "submit_new_patient_details" in tool_names(agent)
+    await agent.submit_new_patient_details(None, full_name="John Doe")
+    await agent.submit_new_patient_details(None, date_of_birth="1984-01-01")
+    await agent.submit_new_patient_details(None, id_number=make_valid_id("2"))
+    await agent.submit_new_patient_details(None, mobile="0501112222")
+    await agent.submit_new_patient_details(None, mobile_confirmed=True)
+    assert agent.call.ctx.state == CallState.SMS_OTP_CHALLENGE

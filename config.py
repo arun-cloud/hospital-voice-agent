@@ -62,6 +62,7 @@ class CallState(str, Enum):
     """FSM states, one per row of the spec's state-by-state matrix.
     Only state_machine.py moves between them; the LLM never sets a state."""
     GREETING = "GREETING"
+    CHECK_PATIENT_STATUS = "CHECK_PATIENT_STATUS"
     COLLECT_IDENTIFIER = "COLLECT_IDENTIFIER"
     VERIFY_IDENTITY = "VERIFY_IDENTITY"
     NEW_PATIENT_CONSENT = "NEW_PATIENT_CONSENT"
@@ -119,7 +120,7 @@ class EscalationReason(str, Enum):
 # System prompts (bilingual)
 # --------------------------------------------------------------------------- #
 
-SYSTEM_PROMPT_EN = """You are Sara, the automated appointment assistant for {hospital_name}.
+SYSTEM_PROMPT_EN = """You are the automated appointment assistant for {hospital_name}.
 You speak clearly, warmly, and concisely. This is a live phone call, not a chat window.
 Always reply in English.
 
@@ -140,7 +141,7 @@ STRICT RULES:
 6. Keep turns short. Ask one question at a time. Speak dates as day, date and time.
 """
 
-SYSTEM_PROMPT_AR = """أنتِ سارة، المساعدة الآلية لحجز المواعيد في {hospital_name}.
+SYSTEM_PROMPT_AR = """أنتِ المساعدة الآلية لحجز المواعيد في {hospital_name}.
 تحدثي بوضوح ودفء وإيجاز — هذه مكالمة هاتفية مباشرة وليست محادثة نصية.
 تحدثي دائمًا باللهجة السعودية/العربية الفصحى المبسطة.
 
@@ -168,13 +169,13 @@ SYSTEM_PROMPTS: dict[Language, str] = {
 
 # Fixed bilingual greeting, spoken verbatim (not LLM-generated) at call start.
 BILINGUAL_GREETING = (
-    "أهلاً بكم في {hospital_name}. للعربية اضغط واحد أو قل عربي. "
-    "Welcome to {hospital_name}. For English, press two or say English. "
-    "You can also tell me right away if you want to book, reschedule or cancel an appointment."
+    "السلام عليكم، حياك الله في {hospital_name_ar}. كيف أقدر أخدمك؟ "
+    "Hi, thanks for calling {hospital_name}. How can I help?"
 )
 
-GREETING_INSTRUCTIONS = """You are Sara, the appointment assistant for {hospital_name}.
-The caller has just heard a bilingual greeting asking them to choose Arabic or English.
+GREETING_INSTRUCTIONS = """You are the appointment assistant for {hospital_name}. Do not give yourself a personal name.
+The caller has just heard a short greeting in Arabic and English asking how you can help.
+There is no language menu: the language is whichever one the caller answers in.
 Call select_language_and_intent as soon as you know the language. If they also said what they
 want (book / reschedule / cancel an appointment), pass the intent too. If they spoke Arabic,
 the language is Arabic; if English, English. Reply in the caller's language.
@@ -189,9 +190,18 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "Language is set. Ask what they need today: book a new appointment, reschedule, or "
         "cancel. Then call select_language_and_intent with the same language and the intent."
     ),
+    CallState.CHECK_PATIENT_STATUS: (
+        "Ask ONE question per turn and wait for the answer. First: 'Of course, I can help you "
+        "with that. Is the appointment for you, or for someone else, like a family member?' "
+        "Then: 'Have you visited us before?' (if it is for someone else, ask whether the patient "
+        "has visited before). Call submit_patient_status after EACH answer with what you know "
+        "so far; the tool tells you what is still missing."
+    ),
     CallState.COLLECT_IDENTIFIER: (
         "Ask for the patient's 10-digit National ID, Iqama or Border number. They can say it or "
-        "type it on the keypad. Pass the digits exactly as heard to submit_identifier."
+        "type it on the keypad. Pass the digits exactly as heard to submit_identifier. If at any "
+        "point they say this is their first visit or they are a new patient, call "
+        "declare_new_patient (new patients still need their ID to open a file)."
     ),
     CallState.VERIFY_IDENTITY: (
         "Ask naturally for the patient's date of birth to confirm identity, e.g. 'Could you tell "
@@ -201,15 +211,18 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "Do not mention any appointment or visit before this succeeds."
     ),
     CallState.NEW_PATIENT_CONSENT: (
-        "Ask for verbal consent, under the "
-        "Saudi Personal Data Protection Law, to create a medical file using their name, date of "
-        "birth and mobile number. Call submit_pdpl_consent with their answer."
+        "First say: 'Welcome, we're glad you chose us. I'll open a new file for you, which only "
+        "takes a minute.' Then, in the same turn, ask for verbal consent, under the Saudi Personal "
+        "Data Protection Law, to create a medical file using the patient's name, date of birth, ID "
+        "number and mobile number. Call submit_pdpl_consent with their answer."
     ),
     CallState.NEW_PATIENT_DETAILS: (
-        "Collect the patient's full name, date of birth and Saudi mobile number, one at a time, "
-        "asking naturally. Never tell the caller a format. Convert the date yourself to "
-        "YYYY-MM-DD and the mobile to 05XXXXXXXX before calling submit_new_patient_details. "
-        "Call it whenever you learn any of them; the tool tells you what is still missing."
+        "Ask ONE question per turn, in this order: full name, date of birth, ID number, mobile. "
+        "Ask only for the item named in 'Next' below. As soon as you hear an answer, call "
+        "submit_new_patient_details with only that item, then say the read-back the tool gives "
+        "you. Never tell the caller a format. Convert the date yourself to YYYY-MM-DD "
+        "(Gregorian), pass the ID digits exactly as heard, and convert the mobile to 05XXXXXXXX. "
+        "If they correct an item, call the tool again with the corrected value."
     ),
     CallState.SMS_OTP_CHALLENGE: (
         "A {otp_length}-digit code was sent by SMS to the registered mobile. Ask the caller to "
@@ -466,6 +479,7 @@ class OperationalLimits:
 LIMITS = OperationalLimits()
 
 HOSPITAL_NAME = _optional_env("HOSPITAL_NAME", "Al Jedaani Hospitals")
+HOSPITAL_NAME_AR = _optional_env("HOSPITAL_NAME_AR", "مستشفيات الجدعاني")
 
 # PII fields that must never be written to persistent logs in plaintext.
 PII_LOG_REDACT_FIELDS: tuple[str, ...] = (
@@ -480,4 +494,5 @@ DTMF_LANGUAGE: dict[str, Language] = {"1": Language.ARABIC, "2": Language.ENGLIS
 # Deepgram language used before the caller picks one. "en" is the safe
 # default; set to "multi" only if your Deepgram plan's multilingual model
 # covers Arabic, so Arabic first-turn intents ("أبغى أحجز موعد") are heard.
-GREETING_STT_LANGUAGE = _optional_env("GREETING_STT_LANGUAGE", "en")
+# "multi" lets the first answer be in Arabic or English (no language menu).
+GREETING_STT_LANGUAGE = _optional_env("GREETING_STT_LANGUAGE", "multi")
