@@ -76,6 +76,10 @@ from state_machine import (
 
 logger = logging.getLogger("agent")
 
+# Actions that read the caller's own words (digits, yes/no) in code.
+_TRANSCRIPT_ACTIONS = frozenset({"report_unclear_input", "submit_new_patient_details"})
+_MAX_PENDING_TURNS = 3  # a number said over a few short turns ("zero five" ... "seven six eight ...")
+
 server = AgentServer()
 
 
@@ -95,7 +99,18 @@ class HospitalCallSession:
         self.ctx: CallContext = new_call_context(caller_number=caller_number)
         self.lock = asyncio.Lock()
         self.dtmf_buffer = ""
-        self.last_transcript = ""  # latest final user transcript, for the ID fallback
+        # Caller turns since the last FSM turn. Digits (ID, mobile) are taken from
+        # here in code, never from the model's rewrite of them.
+        self.user_turns: list[str] = []
+
+    def add_user_turn(self, text: str) -> None:
+        if text and text.strip():
+            self.user_turns = [*self.user_turns, text.strip()][-_MAX_PENDING_TURNS:]
+
+    def take_transcript(self) -> str:
+        """What the caller said since the last FSM turn, and start afresh."""
+        text, self.user_turns = " ".join(self.user_turns), []
+        return text
 
 
 def build_instructions(fsm: HospitalFSM, ctx: CallContext) -> str:
@@ -128,6 +143,9 @@ class HospitalAgent(Agent):
         """Run one FSM turn and apply its effects. Returns the instruction
         the model should follow for its reply."""
         async with self.call.lock:
+            transcript = self.call.take_transcript()
+            if action in _TRANSCRIPT_ACTIONS:
+                args["transcript"] = transcript
             result = await self.call.fsm.handle_turn(self.call.ctx, action, **args)
             await self.apply(result)
             return result.say
@@ -268,8 +286,9 @@ class HospitalAgent(Agent):
             full_name: Patient's full name.
             date_of_birth: Gregorian date as YYYY-MM-DD.
             id_number: 10-digit National ID, Iqama or Border number, digits exactly as heard.
-            mobile: Saudi mobile number, e.g. 05XXXXXXXX.
-            mobile_confirmed: true or false after you read the mobile number back; otherwise omit.
+            mobile: Saudi mobile number, the digits exactly as heard (never add, drop or fix one).
+            mobile_confirmed: the caller's answer after you read the mobile number back: true for
+                yes, false for no or "I'll repeat it"; otherwise omit.
         """
         return await self.act(
             "submit_new_patient_details", full_name=full_name, date_of_birth=date_of_birth,
@@ -392,7 +411,7 @@ class HospitalAgent(Agent):
     @function_tool()
     async def report_unclear_input(self, run_ctx: RunContext) -> str:
         """Call when the caller's answer does not fit the current question."""
-        return await self.act("report_unclear_input", transcript=self.call.last_transcript)
+        return await self.act("report_unclear_input")
 
 
 # --------------------------------------------------------------------------- #
@@ -492,8 +511,14 @@ async def entrypoint(job_ctx: JobContext) -> None:
     @session.on("user_input_transcribed")
     def _on_transcribed(ev: Any) -> None:
         if ev.is_final and ev.transcript:
-            call.last_transcript = ev.transcript
             asyncio.create_task(guard_transcript(ev.transcript))
+
+    @session.on("conversation_item_added")
+    def _on_item_added(ev: Any) -> None:
+        # The whole committed user turn (all final segments), before the LLM's tools run.
+        item = ev.item
+        if getattr(item, "role", None) == "user":
+            call.add_user_turn(getattr(item, "text_content", None) or "")
 
     async def handle_dtmf(digit: str) -> None:
         try:
@@ -508,6 +533,7 @@ async def entrypoint(job_ctx: JobContext) -> None:
                     call.dtmf_buffer += digit
                 if digit == "#" or len(call.dtmf_buffer) >= expected:
                     digits, call.dtmf_buffer = call.dtmf_buffer, ""
+                    call.take_transcript()  # typed entry: spoken words before it are stale
                     result = await call.fsm.handle_dtmf(call.ctx, digits)
                 else:
                     return

@@ -108,6 +108,7 @@ class EscalationReason(str, Enum):
     EMERGENCY_DETECTED = "emergency_detected"
     VERIFICATION_FAILED = "verification_failed"
     ID_VALIDATION_FAILED = "id_validation_failed"
+    MOBILE_VALIDATION_FAILED = "mobile_validation_failed"
     OTP_FAILED = "otp_failed"
     NLU_RETRIES_EXHAUSTED = "nlu_retries_exhausted"
     CUTOFF_WINDOW = "within_24h_cutoff"
@@ -223,9 +224,11 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "Ask ONE question per turn, in this order: full name, date of birth, ID number, mobile. "
         "Ask only for the item named in 'Next' below. As soon as you hear an answer, call "
         "submit_new_patient_details with only that item, then say the read-back the tool gives "
-        "you. Never tell the caller a format. Convert the date yourself to YYYY-MM-DD "
-        "(Gregorian), pass only the ID digits exactly as heard (ignore words around them, even "
-        "misheard ones like 'Gamma'), and convert the mobile to 05XXXXXXXX. "
+        "you. Never tell the caller a format unless the tool tells you to. Convert the date yourself "
+        "to YYYY-MM-DD (Gregorian). Pass the ID and mobile digits exactly as heard: never add, drop "
+        "or fix a digit (ignore words around them, even misheard ones like 'Gamma'). After the "
+        "mobile read-back, if the caller says no or that they will repeat it, call the tool with "
+        "mobile_confirmed=false (and the new number if they said one). "
         "If they correct an item, call the tool again with the corrected value."
     ),
     CallState.SMS_OTP_CHALLENGE: (
@@ -474,6 +477,7 @@ def load_notification_config() -> NotificationConfig:
 class OperationalLimits:
     max_id_attempts: int = 3          # invalid/unknown ID format -> handoff
     max_id_not_found: int = 2         # valid ID with no file: 1st -> keypad retry, last -> new patient
+    max_mobile_attempts: int = 3      # bad/rejected new-patient mobiles: 2nd -> keypad, 3rd -> handoff
     max_dob_attempts: int = 2          # DOB mismatches -> SMS OTP challenge
     max_otp_attempts: int = 3          # OTP mismatches -> handoff
     max_nlu_failures: int = 3          # unparseable answers in a row -> handoff

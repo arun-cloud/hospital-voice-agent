@@ -1,5 +1,5 @@
 from identifiers import (
-    IdType, extract_id_digits, luhn_valid, mask_digits, mask_id, normalize_digits, normalize_saudi_mobile,
+    IdType, extract_id_digits, extract_spoken_digits, luhn_valid, mask_digits, mask_id, normalize_digits, normalize_saudi_mobile,
     parse_dob, validate_saudi_id,
 )
 from fakes import make_valid_id
@@ -68,3 +68,9 @@ def test_extract_id_digits_ignores_words_and_reads_digit_words():
     assert extract_id_digits("رقم الإقامة " + "٢١٢٣٤٥٦٧٨٩") == "2123456789"
     assert extract_id_digits("my number is 12345") is None
     assert extract_id_digits("") is None
+
+
+def test_extract_spoken_digits_keeps_every_digit_in_order():
+    assert extract_spoken_digits("Zero five. Seven six eight. One four three six four.") == "0576814364"
+    assert extract_spoken_digits("صفر خمسة ٥٠١") == "05501"
+    assert extract_spoken_digits("No. Sorry. I will repeat the number again.") == ""

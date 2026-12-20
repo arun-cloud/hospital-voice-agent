@@ -73,3 +73,19 @@ async def test_new_patient_path_exposes_details_tool_with_id_and_mobile_check():
     await agent.submit_new_patient_details(None, mobile="0501112222")
     await agent.submit_new_patient_details(None, mobile_confirmed=True)
     assert agent.call.ctx.state == CallState.SMS_OTP_CHALLENGE
+
+
+async def test_mobile_digits_come_from_the_callers_turn_not_the_model():
+    gw = FakeGateway()
+    agent = HospitalAgent(HospitalCallSession(gw))
+    await agent.on_enter()
+    await agent.select_language_and_intent(None, language="en", intent="book")
+    await agent.submit_patient_status(None, for_self=True, visited_before=False)
+    await agent.submit_pdpl_consent(None, consented=True)
+    await agent.submit_new_patient_details(None, full_name="John Doe")
+    await agent.submit_new_patient_details(None, date_of_birth="1984-01-01")
+    await agent.submit_new_patient_details(None, id_number=make_valid_id("2"))
+    agent.call.add_user_turn("Zero five.")  # a number said over two short turns
+    agent.call.add_user_turn("Seven six eight. One four three six four.")
+    await agent.submit_new_patient_details(None, mobile="05768414364")
+    assert agent.call.ctx.new_patient["mobile"] == "0576814364" and agent.call.user_turns == []

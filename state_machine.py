@@ -25,6 +25,7 @@ Design:
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -44,7 +45,7 @@ from config import (
 )
 from escalation import EscalationEngine, EscalationSignal
 from his_client import HISUnavailableError, SlotUnavailableError, parse_local, riyadh_now
-from identifiers import extract_id_digits, mask_id, normalize_digits, to_ascii_digits, normalize_saudi_mobile, parse_dob, validate_saudi_id
+from identifiers import extract_id_digits, extract_spoken_digits, mask_id, normalize_digits, to_ascii_digits, normalize_saudi_mobile, parse_dob, validate_saudi_id
 
 logger = logging.getLogger("state_machine")
 
@@ -131,6 +132,8 @@ class CallContext:
     id_not_found: int = 0  # valid IDs that had no file (separate from id_attempts)
     id_rejected: bool = False  # the last ID given failed the local check
     id_keypad_asks: int = 0  # times we asked for the ID on the keypad after a rejection
+    mobile_attempts: int = 0  # new-patient mobiles that were invalid or rejected at read-back
+    mobile_keypad_offered: bool = False
     declared_new_patient: bool = False  # caller said this is their first visit
     booking_for_self: Optional[bool] = None  # None = not asked yet; False = for a family member etc.
     visited_before: Optional[bool] = None  # answer to "have you visited us before?"
@@ -260,6 +263,30 @@ def _group_digits(digits: str) -> str:
         last = chunks.pop()
         chunks[-1] += last
     return ", ".join(" ".join(chunk) for chunk in chunks)
+
+
+# Read-back answers, checked in code so a "no" is never lost to the model.
+# A no-cue wins over a yes-cue ("no, that's not right"); "I'll repeat it" is a no.
+_NO_RE = re.compile(
+    r"\b(no|nope|not|wrong|incorrect|mistake|repeat|لا|غلط|خطأ|خطا|مو|مش|أعيد|اعيد)\b", re.IGNORECASE
+)
+_YES_RE = re.compile(
+    r"\b(yes|yeah|yep|yup|correct|right|exactly|ok|okay|sure|نعم|ايوه|أيوه|ايوا|اي|صح|صحيح|تمام|بالضبط|اكيد|أكيد)\b",
+    re.IGNORECASE,
+)
+_REPEAT_RE = re.compile(r"\b(repeat|again|أعيد|اعيد|مرة ثانية|مرة ثانيه)\b", re.IGNORECASE)
+
+
+def spoken_yes_no(transcript: str) -> Optional[bool]:
+    """False if the caller said no (or that they will repeat), True if only
+    yes, None if neither was heard."""
+    if not transcript:
+        return None
+    if _NO_RE.search(transcript):
+        return False
+    if _YES_RE.search(transcript):
+        return True
+    return None
 
 
 def _parse_option(value: Any, options: tuple[dict[str, Any], ...], id_key: str) -> Optional[dict[str, Any]]:
@@ -465,6 +492,8 @@ class HospitalFSM:
             return await self.handle_turn(ctx, SUBMIT_IDENTIFIER, id_number=digits)
         if self._expects_new_patient_id(ctx):
             return await self.handle_turn(ctx, SUBMIT_NEW_PATIENT_DETAILS, id_number=digits)
+        if self._expects_mobile(ctx):
+            return await self.handle_turn(ctx, SUBMIT_NEW_PATIENT_DETAILS, mobile=digits)
         if ctx.state == CallState.SMS_OTP_CHALLENGE:
             return await self.handle_turn(ctx, VERIFY_OTP_CODE, code=digits)
         return None
@@ -473,6 +502,8 @@ class HospitalFSM:
         if ctx.state == CallState.GREETING and ctx.language is None:
             return 1
         if ctx.state == CallState.COLLECT_IDENTIFIER or self._expects_new_patient_id(ctx):
+            return 10
+        if self._expects_mobile(ctx):
             return 10
         if ctx.state == CallState.SMS_OTP_CHALLENGE:
             return LIMITS.otp_length
@@ -633,6 +664,14 @@ class HospitalFSM:
             if ctx.state == CallState.COLLECT_IDENTIFIER:
                 return await self._submit_identifier(ctx, id_number=digits)
             return await self._submit_new_patient_details(ctx, id_number=digits)
+        if self._expects_mobile(ctx):
+            # Digits or a read-back "no" are a real answer, not an unclear one.
+            if extract_spoken_digits(transcript) or (
+                self._awaiting_mobile_yes_no(ctx) and spoken_yes_no(transcript) is not None
+            ):
+                return await self._submit_new_patient_details(ctx, transcript=transcript)
+            if _REPEAT_RE.search(transcript or ""):
+                return self._result(ctx, "The caller will say the number again. Say 'go ahead' briefly and listen.")
         return await self._nlu_failure(ctx, "The answer was unclear. Politely ask again, more simply.")
 
     # ------------------------------------------------------------------- #
@@ -973,6 +1012,48 @@ class HospitalFSM:
     def _expects_id(self, ctx: CallContext) -> bool:
         return ctx.state == CallState.COLLECT_IDENTIFIER or self._expects_new_patient_id(ctx)
 
+    def _expects_mobile(self, ctx: CallContext) -> bool:
+        """The mobile step: asking for the number or for the read-back answer."""
+        return ctx.state == CallState.NEW_PATIENT_DETAILS and self._next_new_patient_field(ctx) in (
+            "mobile", "mobile_confirmed",
+        )
+
+    @staticmethod
+    def _awaiting_mobile_yes_no(ctx: CallContext) -> bool:
+        return bool(ctx.new_patient.get("mobile")) and "mobile_confirmed" not in ctx.new_patient
+
+    def _mobile_from_turn(
+        self, ctx: CallContext, mobile: Optional[str], transcript: str, mixed: bool
+    ) -> Optional[str]:
+        """The mobile digits the caller said this turn. At the mobile step the
+        transcript wins over the model's value, which may add, drop or fix digits.
+        No transcript (keypad, tests) or other fields in the same call -> the
+        model's value. A turn with no spoken digits has no new number."""
+        if not transcript or mixed or not self._expects_mobile(ctx):
+            return mobile or None
+        return extract_spoken_digits(transcript) or None
+
+    async def _mobile_retry(self, ctx: CallContext, reason: str) -> TurnResult:
+        """A failed mobile try (invalid, or "no" at the read-back). 1st -> ask
+        again; 2nd -> offer the keypad; 3rd -> reception, but only after the
+        keypad was offered. Never counts as an unclear answer."""
+        attempts = ctx.mobile_attempts + 1
+        ctx = ctx.evolve(mobile_attempts=attempts, nlu_failures=0)
+        logger.info("Session %s: mobile try %d failed", ctx.session_id, attempts)
+        if attempts >= LIMITS.max_mobile_attempts and ctx.mobile_keypad_offered:
+            return await self._handoff(
+                ctx,
+                EscalationSignal.for_reason(EscalationReason.MOBILE_VALIDATION_FAILED, f"{attempts} failed mobile tries"),
+                "The mobile number could not be taken. Say one short, neutral sentence that a "
+                "receptionist will help with it; do not blame the caller.",
+            )
+        if attempts >= LIMITS.max_mobile_attempts - 1 and not ctx.mobile_keypad_offered:
+            ctx = ctx.evolve(mobile_keypad_offered=True)
+            ask = "Then ask them, in one short sentence, to type the 10-digit mobile number on the phone keypad."
+        else:
+            ask = "Then ask them to say the mobile number again."
+        return self._result(ctx, f"{reason} {ask}")
+
     async def _submit_new_patient_details(
         self,
         ctx: CallContext,
@@ -981,8 +1062,21 @@ class HospitalFSM:
         id_number: Optional[str] = None,
         mobile: Optional[str] = None,
         mobile_confirmed: Optional[bool] = None,
+        transcript: str = "",
         **_: Any,
     ) -> TurnResult:
+        # The model often resends every field it has; only changed ones count.
+        stored = ctx.new_patient
+        if full_name and " ".join(full_name.split()) == stored.get("full_name"):
+            full_name = None
+        if date_of_birth and (dob := parse_dob(date_of_birth)) and dob.isoformat() == stored.get("date_of_birth"):
+            date_of_birth = None
+        if id_number and ctx.id_number and normalize_digits(id_number) == ctx.id_number:
+            id_number = None
+        heard_mobile = self._mobile_from_turn(
+            ctx, mobile, transcript, mixed=bool(full_name or date_of_birth or id_number)
+        )
+        awaiting_yes_no = self._awaiting_mobile_yes_no(ctx)
         details = dict(ctx.new_patient)
         notes: list[str] = []
         problems: list[str] = []
@@ -1002,30 +1096,57 @@ class HospitalFSM:
                 )
             else:
                 problems.append("the date of birth was not a valid date")
-        previous_mobile = details.get("mobile")
-        if mobile:
-            normalized = normalize_saudi_mobile(mobile)
-            if not normalized:
-                problems.append("the mobile must be a Saudi number like 05XXXXXXXX")
-            elif normalized != previous_mobile:
+        ctx = ctx.evolve(new_patient=details)
+        if problems:
+            return await self._nlu_failure(ctx, "Please re-check: " + "; ".join(problems) + ".")
+
+        # Mobile: the code checks the digits and the read-back answer; the model
+        # only relays them. mobile_confirmed is set only by a yes to a read-back.
+        stored_mobile = details.get("mobile")
+        if heard_mobile:
+            normalized = normalize_saudi_mobile(heard_mobile)
+            if normalized is None or normalized != stored_mobile:
+                # A different number replaces an unconfirmed one: that is a "no".
+                if awaiting_yes_no:
+                    details.pop("mobile", None)
+                    ctx = ctx.evolve(new_patient=details)
+                if normalized is None:
+                    return await self._mobile_retry(
+                        ctx,
+                        f"That mobile number is not valid (heard {len(heard_mobile)} digits: "
+                        f"{_group_digits(heard_mobile)}). Tell the caller in one short line: a Saudi "
+                        "mobile is 10 digits starting with 05.",
+                    )
+                if awaiting_yes_no and ctx.mobile_attempts + 1 >= LIMITS.max_mobile_attempts - 1:
+                    # The second failed number: stop reading back; keypad next, then reception.
+                    return await self._mobile_retry(ctx, "The mobile number could not be confirmed by voice.")
+                if awaiting_yes_no:
+                    ctx = ctx.evolve(mobile_attempts=ctx.mobile_attempts + 1)
                 # A new number must be read back before any SMS is sent.
                 details["mobile"] = normalized
-                details.pop("mobile_confirmed", None)
+                ctx = ctx.evolve(new_patient=details)
                 notes.append(
                     f"Read the mobile number back in groups: {_group_digits(normalized)}. "
                     "Ask if it is correct."
                 )
-                mobile_confirmed = None
-        if mobile_confirmed is not None and details.get("mobile"):
-            if mobile_confirmed:
-                details["mobile_confirmed"] = "yes"
+            elif awaiting_yes_no and spoken_yes_no(transcript) is None and mobile_confirmed is None:
+                notes.append(f"Read the mobile number back again: {_group_digits(normalized)}. Ask if it is correct.")
             else:
+                heard_mobile = None  # same number repeated: treat the turn as the read-back answer
+        elif mobile and transcript and self._expects_mobile(ctx) and not awaiting_yes_no:
+            notes.append("No mobile digits were heard. Ask for the mobile number again.")
+        if awaiting_yes_no and not heard_mobile:
+            answer = spoken_yes_no(transcript)
+            if answer is None:
+                answer = mobile_confirmed
+            if answer is True:
+                details["mobile_confirmed"] = "yes"
+                ctx = ctx.evolve(new_patient=details)
+            elif answer is False:
                 details.pop("mobile", None)
-                details.pop("mobile_confirmed", None)
-                notes.append("Apologise and ask for the correct mobile number.")
-        ctx = ctx.evolve(new_patient=details)
-        if problems:
-            return await self._nlu_failure(ctx, "Please re-check: " + "; ".join(problems) + ".")
+                return await self._mobile_retry(
+                    ctx.evolve(new_patient=details), "The caller says the number is wrong. Apologise briefly."
+                )
 
         if id_number:
             check = validate_saudi_id(id_number)

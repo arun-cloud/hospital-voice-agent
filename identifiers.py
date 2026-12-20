@@ -6,6 +6,7 @@ used by the FSM, the HIS client and tests alike.
 
   - normalize_digits: Arabic-Indic / Persian digits -> ASCII, strip spaces,
     hyphens and other separators.
+  - extract_spoken_digits: all digits in a spoken answer (numerals or words).
   - extract_id_digits: the 10 ID digits from a spoken answer, ignoring words
     around them ("my Iqama number is ...") and digit words ("two one ...").
   - validate_saudi_id: 10-digit National ID (1...), Iqama (2...) with the
@@ -74,11 +75,17 @@ def spoken_digits_to_ascii(text: str) -> str:
     return _DIGIT_WORD_RE.sub(lambda m: _DIGIT_WORDS[m.group(0).lower()], to_ascii_digits(text))
 
 
+def extract_spoken_digits(text: str) -> str:
+    """Every digit in a spoken answer, in order, as ASCII; words are dropped
+    ("zero five, seven six eight" -> "05768")."""
+    return normalize_digits(spoken_digits_to_ascii(text))
+
+
 def extract_id_digits(text: str) -> Optional[str]:
     """The ID digits from a spoken answer, or None unless there are exactly 10.
     Words around the number are ignored, even misheard ones ("my Gamma number
     is 2...")."""
-    digits = normalize_digits(spoken_digits_to_ascii(text))
+    digits = extract_spoken_digits(text)
     return digits if len(digits) == 10 else None
 
 

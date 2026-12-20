@@ -373,8 +373,101 @@ async def test_new_patient_mobile_must_be_read_back_before_sms():
     r = await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="0501112222", mobile_confirmed=True)
     assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "mobile_confirmed" not in r.ctx.new_patient
     r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile_confirmed=False)
-    assert "correct mobile number" in r.say and "mobile" not in r.ctx.new_patient
+    assert "say the mobile number again" in r.say and "mobile" not in r.ctx.new_patient
     assert not any(c[0] == "send_otp" for c in gw.calls)
+
+
+# --------------------------------------------------------------- new patient: mobile step (live call 2c087038)
+
+NEW_ID = make_valid_id("2")
+# What the model resent on every mobile turn in the live call.
+RESENT = {"full_name": "John Doe", "date_of_birth": "1984-01-01", "id_number": NEW_ID}
+
+
+async def _at_mobile(fsm):
+    ctx = await _new_patient_details(fsm)
+    for field, value in RESENT.items():
+        ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", **{field: value})).ctx
+    assert fsm._next_new_patient_field(ctx) == "mobile"
+    return ctx
+
+
+async def test_mobile_is_taken_from_the_transcript_not_the_model():
+    fsm, gw, _ = build()
+    ctx = await _at_mobile(fsm)
+    lookups = sum(c[0] == "lookup" for c in gw.calls)
+    # 11 digits were spoken; the model silently dropped one and claimed a confirmation.
+    r = await fsm.handle_turn(
+        ctx, "submit_new_patient_details", **RESENT, mobile="0547681436", mobile_confirmed=True,
+        transcript="Zero five four seven six eight one four three six four.",
+    )
+    assert "a Saudi mobile is 10 digits starting with 05" in r.say and "heard 11 digits" in r.say
+    assert "mobile" not in r.ctx.new_patient and r.ctx.mobile_attempts == 1 and r.ctx.nlu_failures == 0
+    assert sum(c[0] == "lookup" for c in gw.calls) == lookups  # resent ID is not looked up again
+    # The model then rewrote 10 spoken digits as 11; the transcript wins.
+    r = await fsm.handle_turn(
+        r.ctx, "submit_new_patient_details", **RESENT, mobile="05768414364", mobile_confirmed=True,
+        transcript="Zero five. Seven six eight. One four three six four.",
+    )
+    assert r.ctx.new_patient["mobile"] == "0576814364" and "mobile_confirmed" not in r.ctx.new_patient
+    assert "0 5 7, 6 8 1, 4 3 6 4" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile_confirmed=True, transcript="Yes.")
+    assert r.ctx.state == CallState.SMS_OTP_CHALLENGE and ("send_otp", "0576814364") in gw.calls
+
+
+async def test_no_ill_repeat_at_read_back_is_a_correction_not_unclear():
+    fsm, _, _ = build()
+    ctx = await _at_mobile(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="0547681436")).ctx
+    r = await fsm.handle_turn(ctx, "report_unclear_input", transcript="No. Sorry. I will repeat the number again.")
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "mobile" not in r.ctx.new_patient
+    assert r.ctx.nlu_failures == 0 and r.ctx.mobile_attempts == 1 and "say the mobile number again" in r.say
+
+
+async def test_ill_repeat_before_any_number_is_not_unclear():
+    fsm, _, _ = build()
+    ctx = await _at_mobile(fsm)
+    r = await fsm.handle_turn(ctx, "report_unclear_input", transcript="Sorry, I will repeat it.")
+    assert r.ctx.nlu_failures == 0 and r.ctx.mobile_attempts == 0 and "go ahead" in r.say
+
+
+async def test_unclear_answer_with_mobile_digits_is_used_as_the_mobile():
+    fsm, _, _ = build()
+    ctx = await _at_mobile(fsm)
+    r = await fsm.handle_turn(ctx, "report_unclear_input", transcript="it is zero five zero one one one two two two two")
+    assert r.ctx.new_patient["mobile"] == "0501112222" and r.ctx.nlu_failures == 0
+
+
+async def test_spoken_no_overrides_a_model_yes():
+    fsm, gw, _ = build()
+    ctx = await _at_mobile(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="0501112222")).ctx
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", mobile_confirmed=True, transcript="No, that's wrong.")
+    assert "mobile" not in r.ctx.new_patient and not any(c[0] == "send_otp" for c in gw.calls)
+
+
+async def test_new_number_at_read_back_is_read_back_again():
+    fsm, _, _ = build()
+    ctx = await _at_mobile(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="0501112222")).ctx
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", mobile_confirmed=False, mobile="0503334444",
+                              transcript="No, it is 0503334444")
+    assert r.ctx.new_patient["mobile"] == "0503334444" and "mobile_confirmed" not in r.ctx.new_patient
+    assert r.ctx.mobile_attempts == 1 and "Read the mobile number back" in r.say
+
+
+async def test_mobile_offers_keypad_after_two_failures_then_reception():
+    fsm, _, esc = build()
+    ctx = (await _at_mobile(fsm)).evolve(nlu_failures=2)  # mobile tries must not use the NLU budget
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="0547", transcript="zero five four seven")
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "keypad" not in r.say and r.ctx.nlu_failures == 0
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile="12345", transcript="one two three four five")
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "keypad" in r.say and r.ctx.mobile_keypad_offered
+    assert fsm.expected_dtmf_length(r.ctx) == 10
+    r = await fsm.handle_dtmf(r.ctx, "0501112222")
+    assert r.ctx.new_patient["mobile"] == "0501112222" and "Read the mobile number back" in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile_confirmed=False)
+    assert r.ctx.state == CallState.HUMAN_RECEPTION_HANDOFF and esc.events[-1] == "mobile_validation_failed"
 
 
 async def _new_patient_at_id(fsm):
