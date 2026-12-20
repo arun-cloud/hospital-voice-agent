@@ -298,6 +298,15 @@ class HospitalAgent(Agent):
         )
 
     @function_tool()
+    async def submit_safety_answer(self, run_ctx: RunContext, severe: bool) -> str:
+        """Record the caller's answer to the safety question.
+
+        Args:
+            severe: True if they have trouble breathing, chest pain, or anything severe now.
+        """
+        return await self.act("submit_safety_answer", severe=severe)
+
+    @function_tool()
     async def request_other_slots(
         self, run_ctx: RunContext, preferred_date: Optional[str] = None, time_of_day: Optional[str] = None
     ) -> str:

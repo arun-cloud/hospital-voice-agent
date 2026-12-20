@@ -62,6 +62,7 @@ SUBMIT_PDPL_CONSENT = "submit_pdpl_consent"
 SUBMIT_NEW_PATIENT_DETAILS = "submit_new_patient_details"
 VERIFY_OTP_CODE = "verify_otp_code"
 SELECT_CLINICAL_NEED = "select_clinical_need"
+SUBMIT_SAFETY_ANSWER = "submit_safety_answer"
 REQUEST_OTHER_SLOTS = "request_other_slots"
 SELECT_SLOT = "select_slot"
 CONFIRM_ACTION = "confirm_action"
@@ -84,6 +85,7 @@ STATE_ACTIONS: dict[CallState, frozenset[str]] = {
     CallState.NEW_PATIENT_CONSENT: frozenset({SUBMIT_PDPL_CONSENT}),
     CallState.NEW_PATIENT_DETAILS: frozenset({SUBMIT_NEW_PATIENT_DETAILS}),
     CallState.SMS_OTP_CHALLENGE: frozenset({VERIFY_OTP_CODE}),
+    CallState.SAFETY_CHECK: frozenset({SUBMIT_SAFETY_ANSWER}),
     CallState.NARROW_CLINICAL_NEED: frozenset({SELECT_CLINICAL_NEED}),
     CallState.FETCH_SLOTS: frozenset({SELECT_SLOT, REQUEST_OTHER_SLOTS}),
     CallState.CONFIRM_BOOKING: frozenset({CONFIRM_ACTION}),
@@ -382,6 +384,7 @@ class HospitalFSM:
             VERIFY_DOB: self._verify_dob,
             SUBMIT_PDPL_CONSENT: self._submit_pdpl_consent,
             SUBMIT_NEW_PATIENT_DETAILS: self._submit_new_patient_details,
+            SUBMIT_SAFETY_ANSWER: self._submit_safety_answer,
             VERIFY_OTP_CODE: self._verify_otp_code,
             SELECT_CLINICAL_NEED: self._select_clinical_need,
             REQUEST_OTHER_SLOTS: self._request_other_slots,
@@ -1097,8 +1100,22 @@ class HospitalFSM:
             dept_id, dept_name = dept["department_id"], dept["department_name"]
 
         ctx = ctx.evolve(specialty_id=dept_id, specialty_name=dept_name, doctor_id=doctor_id, nlu_failures=0)
+        if symptoms and symptoms.strip():
+            logger.info("Session %s: safety check asked", ctx.session_id)
+            return self._result(ctx.evolve(state=CallState.SAFETY_CHECK))
+        return await self._continue_to_slots(ctx)
+
+    async def _continue_to_slots(self, ctx: CallContext) -> TurnResult:
         ctx = await self._stage2_eligibility(ctx, self._now().date().isoformat())
         return await self._fetch_slots(ctx)
+
+    async def _submit_safety_answer(self, ctx: CallContext, severe: Optional[bool] = None, **_: Any) -> TurnResult:
+        if severe is None:
+            return await self._nlu_failure(ctx, "Ask again: yes or no, is anything severe right now?")
+        if severe:
+            return await self._emergency(ctx)
+        logger.info("Session %s: safety check passed", ctx.session_id)
+        return await self._continue_to_slots(ctx)
 
     async def _stage2_eligibility(self, ctx: CallContext, service_date: str) -> CallContext:
         """Stage-2 NPHIES: anything other than 'eligible' means self-pay."""

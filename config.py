@@ -69,6 +69,7 @@ class CallState(str, Enum):
     NEW_PATIENT_DETAILS = "NEW_PATIENT_DETAILS"
     SMS_OTP_CHALLENGE = "SMS_OTP_CHALLENGE"
     NARROW_CLINICAL_NEED = "NARROW_CLINICAL_NEED"
+    SAFETY_CHECK = "SAFETY_CHECK"
     FETCH_SLOTS = "FETCH_SLOTS"
     CONFIRM_BOOKING = "CONFIRM_BOOKING"
     BOOKING_COMMITTED = "BOOKING_COMMITTED"
@@ -233,6 +234,11 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "a follow-up with the same doctor and clinic. Otherwise ask what the problem is and map it "
         "to ONE clinic from the list below, confirm it with the caller, then call "
         "select_clinical_need. Do not read the whole list or the IDs. No medical advice."
+    ),
+    CallState.SAFETY_CHECK: (
+        "Ask exactly one question, in the caller's language: 'Do you have any trouble breathing, "
+        "chest pain, or anything that feels severe right now?' Then call submit_safety_answer "
+        "with severe=true or false. No medical advice."
     ),
     CallState.FETCH_SLOTS: (
         "Offer the slots listed below (at most two), as day, date and time with the doctor's name. "

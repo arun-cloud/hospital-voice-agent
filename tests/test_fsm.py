@@ -425,7 +425,16 @@ async def test_full_booking_flow_holds_then_commits():
     ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=False)).ctx
     assert ctx.state == CallState.END_CALL
 
-
+async def test_symptoms_trigger_safety_check():
+    fsm, _, _ = build()
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10", symptoms="knee pain")).ctx
+    assert ctx.state == CallState.SAFETY_CHECK
+    no = (await fsm.handle_turn(ctx, "submit_safety_answer", severe=False)).ctx
+    assert no.state == CallState.FETCH_SLOTS
+    yes = await fsm.handle_turn(ctx, "submit_safety_answer", severe=True)
+    assert yes.ctx.state == CallState.EMERGENCY_ESCALATION and "997" in yes.say
+    
 async def test_stage2_nphies_not_covered_falls_back_to_cash():
     fsm, gw, _ = build()
     gw.coverage = {"inforce": True}
