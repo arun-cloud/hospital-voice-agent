@@ -6,6 +6,8 @@ used by the FSM, the HIS client and tests alike.
 
   - normalize_digits: Arabic-Indic / Persian digits -> ASCII, strip spaces,
     hyphens and other separators.
+  - extract_id_digits: the 10 ID digits from a spoken answer, ignoring words
+    around them ("my Iqama number is ...") and digit words ("two one ...").
   - validate_saudi_id: 10-digit National ID (1...), Iqama (2...) with the
     NIC Mod-10 (Luhn) checksum, or Border Number (3.../4..., no checksum).
   - normalize_saudi_mobile: +9665XXXXXXXX / 9665... / 5XXXXXXXX -> 05XXXXXXXX.
@@ -25,8 +27,22 @@ _DIGIT_MAP = str.maketrans(
     "01234567890123456789",
 )
 
-_ID_TEN_DIGITS = re.compile(r"\b\d{10}\b")
 _LONG_DIGIT_RUN = re.compile(r"\d{4,}")
+
+
+# Digit words that speech-to-text sometimes writes out instead of numerals.
+_DIGIT_WORDS: dict[str, str] = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    "صفر": "0", "واحد": "1", "اثنين": "2", "اثنان": "2", "اتنين": "2",
+    "ثلاثة": "3", "ثلاث": "3", "تلاتة": "3", "أربعة": "4", "اربعة": "4", "أربع": "4", "اربع": "4",
+    "خمسة": "5", "خمس": "5", "ستة": "6", "ست": "6", "سبعة": "7", "سبع": "7",
+    "ثمانية": "8", "ثمان": "8", "تمانية": "8", "تسعة": "9", "تسع": "9",
+}
+_DIGIT_WORD_RE = re.compile(
+    r"\b(" + "|".join(sorted(map(re.escape, _DIGIT_WORDS), key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
 
 
 class IdType(str, Enum):
@@ -53,6 +69,19 @@ def to_ascii_digits(text: str) -> str:
     return (text or "").translate(_DIGIT_MAP)
 
 
+def spoken_digits_to_ascii(text: str) -> str:
+    """Arabic-Indic digits and digit words ("two", "خمسة") -> ASCII digits."""
+    return _DIGIT_WORD_RE.sub(lambda m: _DIGIT_WORDS[m.group(0).lower()], to_ascii_digits(text))
+
+
+def extract_id_digits(text: str) -> Optional[str]:
+    """The ID digits from a spoken answer, or None unless there are exactly 10.
+    Words around the number are ignored, even misheard ones ("my Gamma number
+    is 2...")."""
+    digits = normalize_digits(spoken_digits_to_ascii(text))
+    return digits if len(digits) == 10 else None
+
+
 def luhn_valid(number: str) -> bool:
     """NIC Mod-10 (Luhn) checksum used by Saudi National ID and Iqama."""
     if not number.isdigit():
@@ -69,7 +98,7 @@ def luhn_valid(number: str) -> bool:
 
 
 def validate_saudi_id(raw: str) -> IdValidation:
-    number = normalize_digits(raw)
+    number = normalize_digits(spoken_digits_to_ascii(raw))
     if len(number) != 10:
         return IdValidation(ok=False, id_number=number, error="length")
     first = number[0]

@@ -95,6 +95,7 @@ class HospitalCallSession:
         self.ctx: CallContext = new_call_context(caller_number=caller_number)
         self.lock = asyncio.Lock()
         self.dtmf_buffer = ""
+        self.last_transcript = ""  # latest final user transcript, for the ID fallback
 
 
 def build_instructions(fsm: HospitalFSM, ctx: CallContext) -> str:
@@ -203,8 +204,14 @@ class HospitalAgent(Agent):
 
         Args:
             id_number: The digits exactly as spoken (Arabic or Western digits are both fine).
+                Leave out any words around them, such as "my Iqama number is".
         """
         return await self.act("submit_identifier", id_number=id_number)
+
+    @function_tool()
+    async def confirm_rejected_id(self, run_ctx: RunContext) -> str:
+        """The caller says the ID that was just rejected is correct (e.g. "that's correct", "yes, it's right")."""
+        return await self.act("confirm_rejected_id")
 
     @function_tool()
     async def submit_patient_status(
@@ -385,7 +392,7 @@ class HospitalAgent(Agent):
     @function_tool()
     async def report_unclear_input(self, run_ctx: RunContext) -> str:
         """Call when the caller's answer does not fit the current question."""
-        return await self.act("report_unclear_input")
+        return await self.act("report_unclear_input", transcript=self.call.last_transcript)
 
 
 # --------------------------------------------------------------------------- #
@@ -485,6 +492,7 @@ async def entrypoint(job_ctx: JobContext) -> None:
     @session.on("user_input_transcribed")
     def _on_transcribed(ev: Any) -> None:
         if ev.is_final and ev.transcript:
+            call.last_transcript = ev.transcript
             asyncio.create_task(guard_transcript(ev.transcript))
 
     async def handle_dtmf(digit: str) -> None:

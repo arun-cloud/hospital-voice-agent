@@ -200,7 +200,9 @@ STATE_GUIDANCE: dict["CallState", str] = {
     ),
     CallState.COLLECT_IDENTIFIER: (
         "Ask for the patient's 10-digit National ID, Iqama or Border number. They can say it or "
-        "type it on the keypad. Pass the digits exactly as heard to submit_identifier. If at any "
+        "type it on the keypad. Pass only the digits, exactly as heard, to submit_identifier. Callers "
+        "often add words like 'my Iqama number is', which speech-to-text may mishear (e.g. 'Gamma'): "
+        "ignore those words and never call report_unclear_input when they said digits. If at any "
         "point they say this is their first visit or they are a new patient, call "
         "declare_new_patient (new patients still need their ID to open a file)."
     ),
@@ -222,7 +224,8 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "Ask only for the item named in 'Next' below. As soon as you hear an answer, call "
         "submit_new_patient_details with only that item, then say the read-back the tool gives "
         "you. Never tell the caller a format. Convert the date yourself to YYYY-MM-DD "
-        "(Gregorian), pass the ID digits exactly as heard, and convert the mobile to 05XXXXXXXX. "
+        "(Gregorian), pass only the ID digits exactly as heard (ignore words around them, even "
+        "misheard ones like 'Gamma'), and convert the mobile to 05XXXXXXXX. "
         "If they correct an item, call the tool again with the corrected value."
     ),
     CallState.SMS_OTP_CHALLENGE: (

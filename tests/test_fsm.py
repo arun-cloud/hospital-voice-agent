@@ -84,13 +84,78 @@ async def test_tools_are_gated_by_state():
 
 # --------------------------------------------------------------- identity
 
-async def test_invalid_id_three_times_hands_off():
+BAD_CHECKSUM = "2383823833"
+
+
+async def test_invalid_id_length_three_times_hands_off():
     fsm, gw, esc = build()
     ctx = await start(fsm)
     for _ in range(LIMITS.max_id_attempts):
-        ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number="1234567890")).ctx
+        ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number="12345")).ctx
     assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+    assert esc.events == ["id_validation_failed"]
     assert not any(c[0] == "lookup" for c in gw.calls), "invalid IDs must never hit the HIS"
+
+
+async def test_checksum_failure_asks_keypad_then_keypad_failure_hands_off():
+    fsm, gw, esc = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "submit_identifier", id_number=BAD_CHECKSUM)
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and "keypad" in r.say
+    assert "2 3 8" not in r.say, "a checksum failure must not invite a 'that's correct' read-back"
+    r = await fsm.handle_dtmf(r.ctx, BAD_CHECKSUM)
+    assert r.ctx.state == CallState.HUMAN_RECEPTION_HANDOFF and "receptionist" in r.say
+    assert len(esc.events) == 1
+    assert not any(c[0] == "lookup" for c in gw.calls)
+
+
+async def test_checksum_failure_then_valid_keypad_id_verifies():
+    fsm, _, esc = build()
+    ctx = await start(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=BAD_CHECKSUM)).ctx
+    ctx = (await fsm.handle_dtmf(ctx, NID)).ctx
+    assert ctx.state == CallState.VERIFY_IDENTITY and not ctx.id_rejected
+    assert esc.events == []
+
+
+async def test_caller_insists_rejected_id_is_correct_never_loops():
+    fsm, _, esc = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "submit_identifier", id_number=BAD_CHECKSUM)
+    assert "confirm_rejected_id" in r.say
+    r = await fsm.handle_turn(r.ctx, "confirm_rejected_id")
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and "keypad" in r.say and r.ctx.nlu_failures == 0
+    r = await fsm.handle_turn(r.ctx, "confirm_rejected_id")
+    assert r.ctx.state == CallState.HUMAN_RECEPTION_HANDOFF and len(esc.events) == 1
+
+
+async def test_confirm_rejected_id_without_a_rejection_is_unclear():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "confirm_rejected_id")
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and r.ctx.nlu_failures == 1
+
+
+async def test_unclear_answer_with_id_digits_is_used_as_the_id():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    spoken = "My Gamma number is " + " ".join(NID)
+    r = await fsm.handle_turn(ctx, "report_unclear_input", transcript=spoken)
+    assert r.ctx.state == CallState.VERIFY_IDENTITY and r.ctx.nlu_failures == 0
+
+
+async def test_unclear_answer_without_id_digits_still_counts():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "report_unclear_input", transcript="my Gamma number is")
+    assert r.ctx.state == CallState.COLLECT_IDENTIFIER and r.ctx.nlu_failures == 1
+
+
+async def test_existing_patient_id_with_words_around_it():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    r = await fsm.handle_turn(ctx, "submit_identifier", id_number=f"my ID number is {NID}")
+    assert r.ctx.state == CallState.VERIFY_IDENTITY
 
 
 async def test_dob_required_even_when_caller_id_matches():
@@ -312,14 +377,45 @@ async def test_new_patient_mobile_must_be_read_back_before_sms():
     assert not any(c[0] == "send_otp" for c in gw.calls)
 
 
-async def test_new_patient_invalid_id_reads_back_and_stays():
-    fsm, _, _ = build()
+async def _new_patient_at_id(fsm):
     ctx = await _new_patient_details(fsm)
     ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", full_name="John Doe")).ctx
-    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", date_of_birth="1984-01-01")).ctx
-    r = await fsm.handle_turn(ctx, "submit_new_patient_details", id_number="2383823833")  # bad checksum
-    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "2 3 8, 3 8 2, 3 8 3 3" in r.say
+    return (await fsm.handle_turn(ctx, "submit_new_patient_details", date_of_birth="1984-01-01")).ctx
+
+
+async def test_new_patient_checksum_failure_asks_keypad_and_keeps_details():
+    fsm, _, _ = build()
+    ctx = await _new_patient_at_id(fsm)
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", id_number=BAD_CHECKSUM)
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "keypad" in r.say
     assert r.ctx.id_attempts == 1 and r.ctx.new_patient["full_name"] == "John Doe"
+    assert fsm.expected_dtmf_length(r.ctx) == 10
+    r = await fsm.handle_dtmf(r.ctx, make_valid_id("2"))
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "Next: ask only for a Saudi mobile" in r.say
+
+
+async def test_new_patient_keypad_checksum_failure_hands_off():
+    fsm, _, esc = build()
+    ctx = await _new_patient_at_id(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", id_number=BAD_CHECKSUM)).ctx
+    r = await fsm.handle_dtmf(ctx, BAD_CHECKSUM)
+    assert r.ctx.state == CallState.HUMAN_RECEPTION_HANDOFF and len(esc.events) == 1
+
+
+async def test_new_patient_thats_correct_after_rejected_id():
+    fsm, _, _ = build()
+    ctx = await _new_patient_at_id(fsm)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", id_number=BAD_CHECKSUM)).ctx
+    r = await fsm.handle_turn(ctx, "confirm_rejected_id")
+    assert r.ctx.state == CallState.NEW_PATIENT_DETAILS and "keypad" in r.say
+
+
+async def test_new_patient_misheard_iqama_words_still_take_the_digits():
+    fsm, _, _ = build()
+    ctx = await _new_patient_at_id(fsm)
+    new_id = make_valid_id("2")
+    r = await fsm.handle_turn(ctx, "report_unclear_input", transcript=f"My Gamma number {new_id}")
+    assert r.ctx.id_number == new_id and r.ctx.nlu_failures == 0
 
 
 async def test_new_patient_id_with_file_and_matching_dob_uses_that_file():
@@ -364,9 +460,9 @@ async def test_speak_dob_in_words():
 async def test_invalid_id_reads_back_digits_and_last_try_asks_slowly():
     fsm, _, _ = build()
     ctx = await start(fsm)
-    r = await fsm.handle_turn(ctx, "submit_identifier", id_number="2383823833")  # bad checksum
-    assert "2 3 8, 3 8 2, 3 8 3 3" in r.say and "last try" not in r.say
-    r = await fsm.handle_turn(r.ctx, "submit_identifier", id_number="2383823833")
+    r = await fsm.handle_turn(ctx, "submit_identifier", id_number="5383823833")  # bad prefix
+    assert "5 3 8, 3 8 2, 3 8 3 3" in r.say and "last try" not in r.say
+    r = await fsm.handle_turn(r.ctx, "submit_identifier", id_number="5383823833")
     assert "last try" in r.say and "three digits at a time" in r.say
     assert r.ctx.state == CallState.COLLECT_IDENTIFIER
 

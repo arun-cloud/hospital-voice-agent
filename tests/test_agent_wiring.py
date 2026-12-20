@@ -38,6 +38,7 @@ async def test_tools_follow_state():
     assert agent.call.ctx.state == CallState.COLLECT_IDENTIFIER
     assert "submit_identifier" in tool_names(agent)
     assert "declare_new_patient" in tool_names(agent)
+    assert "confirm_rejected_id" in tool_names(agent)
     assert "verify_dob" not in tool_names(agent)
     assert "CURRENT STEP: COLLECT_IDENTIFIER" in agent.instructions
 

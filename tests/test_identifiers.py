@@ -1,5 +1,5 @@
 from identifiers import (
-    IdType, luhn_valid, mask_digits, mask_id, normalize_digits, normalize_saudi_mobile,
+    IdType, extract_id_digits, luhn_valid, mask_digits, mask_id, normalize_digits, normalize_saudi_mobile,
     parse_dob, validate_saudi_id,
 )
 from fakes import make_valid_id
@@ -57,3 +57,14 @@ def test_dob_parsing():
     assert parse_dob("12/04/1990").isoformat() == "1990-04-12"
     assert parse_dob("2999-01-01") is None
     assert parse_dob("yesterday") is None
+
+
+def test_extract_id_digits_ignores_words_and_reads_digit_words():
+    nid = make_valid_id("2")
+    assert extract_id_digits(f"My Iqama number is {nid}") == nid
+    assert extract_id_digits("my Gamma number " + " ".join(nid)) == nid
+    words = "zero one two three four five six seven eight nine".split()
+    assert extract_id_digits(" ".join(words[int(d)] for d in nid)) == nid
+    assert extract_id_digits("رقم الإقامة " + "٢١٢٣٤٥٦٧٨٩") == "2123456789"
+    assert extract_id_digits("my number is 12345") is None
+    assert extract_id_digits("") is None

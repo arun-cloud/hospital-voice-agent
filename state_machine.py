@@ -44,7 +44,7 @@ from config import (
 )
 from escalation import EscalationEngine, EscalationSignal
 from his_client import HISUnavailableError, SlotUnavailableError, parse_local, riyadh_now
-from identifiers import mask_id, normalize_digits, to_ascii_digits, normalize_saudi_mobile, parse_dob, validate_saudi_id
+from identifiers import extract_id_digits, mask_id, normalize_digits, to_ascii_digits, normalize_saudi_mobile, parse_dob, validate_saudi_id
 
 logger = logging.getLogger("state_machine")
 
@@ -55,6 +55,7 @@ logger = logging.getLogger("state_machine")
 
 SELECT_LANGUAGE_AND_INTENT = "select_language_and_intent"
 SUBMIT_IDENTIFIER = "submit_identifier"
+CONFIRM_REJECTED_ID = "confirm_rejected_id"
 DECLARE_NEW_PATIENT = "declare_new_patient"
 SUBMIT_PATIENT_STATUS = "submit_patient_status"
 VERIFY_DOB = "verify_dob"
@@ -80,10 +81,10 @@ GLOBAL_ACTIONS: frozenset[str] = frozenset({
 STATE_ACTIONS: dict[CallState, frozenset[str]] = {
     CallState.GREETING: frozenset({SELECT_LANGUAGE_AND_INTENT}),
     CallState.CHECK_PATIENT_STATUS: frozenset({SUBMIT_PATIENT_STATUS, DECLARE_NEW_PATIENT}),
-    CallState.COLLECT_IDENTIFIER: frozenset({SUBMIT_IDENTIFIER, DECLARE_NEW_PATIENT}),
+    CallState.COLLECT_IDENTIFIER: frozenset({SUBMIT_IDENTIFIER, DECLARE_NEW_PATIENT, CONFIRM_REJECTED_ID}),
     CallState.VERIFY_IDENTITY: frozenset({VERIFY_DOB}),
     CallState.NEW_PATIENT_CONSENT: frozenset({SUBMIT_PDPL_CONSENT}),
-    CallState.NEW_PATIENT_DETAILS: frozenset({SUBMIT_NEW_PATIENT_DETAILS}),
+    CallState.NEW_PATIENT_DETAILS: frozenset({SUBMIT_NEW_PATIENT_DETAILS, CONFIRM_REJECTED_ID}),
     CallState.SMS_OTP_CHALLENGE: frozenset({VERIFY_OTP_CODE}),
     CallState.SAFETY_CHECK: frozenset({SUBMIT_SAFETY_ANSWER}),
     CallState.NARROW_CLINICAL_NEED: frozenset({SELECT_CLINICAL_NEED}),
@@ -128,6 +129,8 @@ class CallContext:
     id_type: Optional[str] = None
     id_attempts: int = 0
     id_not_found: int = 0  # valid IDs that had no file (separate from id_attempts)
+    id_rejected: bool = False  # the last ID given failed the local check
+    id_keypad_asks: int = 0  # times we asked for the ID on the keypad after a rejection
     declared_new_patient: bool = False  # caller said this is their first visit
     booking_for_self: Optional[bool] = None  # None = not asked yet; False = for a family member etc.
     visited_before: Optional[bool] = None  # answer to "have you visited us before?"
@@ -379,6 +382,7 @@ class HospitalFSM:
         self._handlers: dict[str, Handler] = {
             SELECT_LANGUAGE_AND_INTENT: self._select_language_and_intent,
             SUBMIT_IDENTIFIER: self._submit_identifier,
+            CONFIRM_REJECTED_ID: self._confirm_rejected_id,
             DECLARE_NEW_PATIENT: self._declare_new_patient,
             SUBMIT_PATIENT_STATUS: self._submit_patient_status,
             VERIFY_DOB: self._verify_dob,
@@ -549,6 +553,11 @@ class HospitalFSM:
             )
         if ctx.state == CallState.CHECK_PATIENT_STATUS and ctx.declared_new_patient:
             lines.append("The caller already said this is a first visit; do not ask again whether they visited before.")
+        if ctx.id_rejected and self._expects_id(ctx):
+            lines.append(
+                "The last ID did not pass the check. If the caller says the number is correct, call "
+                "confirm_rejected_id. If they say digits again, call the ID tool with the digits."
+            )
         allowed = sorted(allowed_actions(ctx.state))
         if allowed:
             lines.append("Tools you may call now: " + ", ".join(allowed))
@@ -615,7 +624,15 @@ class HospitalFSM:
             )
         return self._result(ctx, note)
 
-    async def _report_unclear(self, ctx: CallContext, **_: Any) -> TurnResult:
+    async def _report_unclear(self, ctx: CallContext, transcript: str = "", **_: Any) -> TurnResult:
+        # At an ID step the caller often wraps the number in words that STT mishears
+        # ("my Gamma number is ..."). If the transcript holds exactly 10 digits, use them.
+        digits = extract_id_digits(transcript) if self._expects_id(ctx) else None
+        if digits:
+            logger.info("Session %s: ID digits recovered from an 'unclear' answer", ctx.session_id)
+            if ctx.state == CallState.COLLECT_IDENTIFIER:
+                return await self._submit_identifier(ctx, id_number=digits)
+            return await self._submit_new_patient_details(ctx, id_number=digits)
         return await self._nlu_failure(ctx, "The answer was unclear. Politely ask again, more simply.")
 
     # ------------------------------------------------------------------- #
@@ -720,21 +737,24 @@ class HospitalFSM:
     # ------------------------------------------------------------------- #
 
     async def _invalid_id(self, ctx: CallContext, check: Any) -> TurnResult:
-        """A locally invalid ID: read back what was heard; the last try asks for it
-        slowly; after max_id_attempts, hand off. Used by both ID steps."""
+        """A locally invalid ID. Used by both ID steps.
+        Checksum failure: 1st -> ask for the keypad; any later one -> reception.
+        Length/prefix: read back what was heard; the last try asks for it slowly;
+        after max_id_attempts, reception."""
         attempts = ctx.id_attempts + 1
-        ctx = ctx.evolve(id_attempts=attempts)
+        ctx = ctx.evolve(id_attempts=attempts, id_rejected=True, nlu_failures=0)
         logger.info("Session %s: ID rejected locally (%s), attempt %d", ctx.session_id, check.error, attempts)
-        if attempts >= LIMITS.max_id_attempts:
-            return await self._handoff(
-                ctx,
-                EscalationSignal.for_reason(EscalationReason.ID_VALIDATION_FAILED, f"{attempts} invalid IDs"),
-                "The ID could not be validated.",
+        if check.error == "checksum":
+            if ctx.id_keypad_asks:
+                return await self._id_handoff(ctx, f"checksum failed again after keypad ask ({attempts} invalid IDs)")
+            return self._ask_id_on_keypad(
+                ctx, "That ID did not pass our check; a digit was probably misheard."
             )
+        if attempts >= LIMITS.max_id_attempts:
+            return await self._id_handoff(ctx, f"{attempts} invalid IDs")
         reason = {
             "length": "It must be exactly 10 digits.",
             "prefix": "It must start with 1 (National ID), 2 (Iqama), or 3/4 (Border number).",
-            "checksum": "One of the digits seems wrong.",
         }.get(check.error or "", "")
         heard = _group_digits(check.id_number)
         readback = (
@@ -750,9 +770,43 @@ class HospitalFSM:
             ask = "Ask them to repeat it slowly or type it."
         return self._result(ctx, f"That ID is not valid. {reason}{readback} {ask}")
 
+    def _ask_id_on_keypad(self, ctx: CallContext, reason: str) -> TurnResult:
+        ctx = ctx.evolve(id_keypad_asks=ctx.id_keypad_asks + 1)
+        return self._result(
+            ctx,
+            f"{reason} Do not read the number back. Ask them, in one short sentence, to type the "
+            "10-digit ID on the phone keypad.",
+        )
+
+    async def _id_handoff(self, ctx: CallContext, detail: str) -> TurnResult:
+        return await self._handoff(
+            ctx,
+            EscalationSignal.for_reason(EscalationReason.ID_VALIDATION_FAILED, detail),
+            "The ID could not be checked. Say one short, neutral sentence that a receptionist will "
+            "help with it; do not blame the caller.",
+        )
+
+    async def _confirm_rejected_id(self, ctx: CallContext, **_: Any) -> TurnResult:
+        """The caller insists a rejected ID is right ("that's correct"). It still
+        failed the check, so it cannot be used: ask for the keypad (once more at
+        most), then hand over. Never loops."""
+        if not (ctx.id_rejected and self._expects_id(ctx)):
+            return await self._nlu_failure(ctx, "No ID is waiting to be confirmed. Follow the CURRENT STEP.")
+        ctx = ctx.evolve(nlu_failures=0)
+        if ctx.id_keypad_asks >= 2:
+            return await self._id_handoff(ctx, "caller insists on an ID that fails the check")
+        return self._ask_id_on_keypad(
+            ctx,
+            "The caller says the number is correct, but it did not pass our check. Say you "
+            "understand, and that typing it avoids a hearing mistake.",
+        )
+
     async def _lookup_id(self, ctx: CallContext, check: Any) -> tuple[CallContext, dict[str, Any]]:
         """Store a valid ID, look it up, and set coverage / payment mode."""
-        ctx = ctx.evolve(id_number=check.id_number, id_type=check.id_type.value if check.id_type else None, nlu_failures=0)
+        ctx = ctx.evolve(
+            id_number=check.id_number, id_type=check.id_type.value if check.id_type else None,
+            id_rejected=False, nlu_failures=0,
+        )
         lookup = await self._gw.lookup_patient_and_eligibility(check.id_number)
         inforce = (lookup.get("coverage") or {}).get("inforce")
         ctx = ctx.evolve(
@@ -915,6 +969,9 @@ class HospitalFSM:
 
     def _expects_new_patient_id(self, ctx: CallContext) -> bool:
         return ctx.state == CallState.NEW_PATIENT_DETAILS and self._next_new_patient_field(ctx) == "id_number"
+
+    def _expects_id(self, ctx: CallContext) -> bool:
+        return ctx.state == CallState.COLLECT_IDENTIFIER or self._expects_new_patient_id(ctx)
 
     async def _submit_new_patient_details(
         self,
