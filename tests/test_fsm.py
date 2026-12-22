@@ -2,7 +2,7 @@ import pytest
 
 from config import LIMITS, CallIntent, CallState, Language, PaymentMode
 from escalation import EscalationEngine
-from state_machine import HospitalFSM, new_call_context
+from state_machine import HospitalFSM, match_doctors, new_call_context
 from fakes import NOW, FakeGateway, at, make_valid_id
 
 pytestmark = pytest.mark.asyncio
@@ -824,3 +824,67 @@ async def test_verified_note_greets_by_first_name():
     note = HospitalFSM._verified_note(CallContext(session_id="s", patient_name="AHMED MOHAMMED ALI"))
     assert "Ahmed" in note
     assert "Thank the caller briefly" in HospitalFSM._verified_note(CallContext(session_id="s"))
+
+
+# --------------------------------------------------------------- confirm read-back / doctor by name
+
+@pytest.mark.parametrize("language", [Language.ENGLISH, Language.ARABIC])
+async def test_confirm_read_back_has_patient_name_and_all_details(language):
+    fsm, _, _ = build()
+    ctx = (await verified(fsm)).evolve(language=language, patient_name="Ahmed Al-Harbi")
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    r = await fsm.handle_turn(ctx, "select_slot", option=1)
+    assert r.ctx.state == CallState.CONFIRM_BOOKING
+    assert "Patient: Ahmed Al-Harbi" in r.say
+    assert "Doctor: Dr. Sami; Clinic: Cardiology" in r.say and "Payment mode:" in r.say
+
+
+async def test_named_doctor_limits_the_search_also_after_the_safety_check():
+    fsm, _, _ = build()
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10", symptoms="rash", doctor_name="Linah")).ctx
+    assert ctx.state == CallState.SAFETY_CHECK
+    ctx = (await fsm.handle_turn(ctx, "submit_safety_answer", severe=False)).ctx
+    assert ctx.state == CallState.FETCH_SLOTS and {s["doctor_id"] for s in ctx.offered_slots} == {"8"}
+    # "Any doctor is fine" lifts the limit.
+    ctx = (await fsm.handle_turn(ctx, "request_other_slots", doctor_name="any")).ctx
+    assert {s["doctor_id"] for s in ctx.offered_slots} == {"7"}
+
+
+async def test_named_doctor_without_open_times_offers_the_clinic_and_says_so():
+    fsm, _, esc = build()
+    ctx = await verified(fsm)
+    r = await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10", doctor_name="Omar")
+    assert r.ctx.state == CallState.FETCH_SLOTS and len(r.ctx.offered_slots) == 2
+    assert "Omar has no other open times" in r.say and esc.events == []
+
+
+async def test_unknown_doctor_is_never_invented():
+    fsm, _, _ = build()
+    ctx = await verified(fsm)
+    r = await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10", doctor_name="Zubaida")
+    assert r.ctx.state == CallState.FETCH_SLOTS and "No doctor called 'Zubaida'" in r.say
+    r2 = await fsm.handle_turn(r.ctx, "request_other_slots", doctor_name="Zubaida")
+    assert r2.ctx.offered_slots == r.ctx.offered_slots and "No doctor called" in r2.say
+
+
+async def test_asking_for_a_doctor_keeps_that_doctors_offered_time():
+    fsm, _, _ = build()
+    ctx = await verified(fsm)
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    first = ctx.offered_slots[0]
+    ctx = (await fsm.handle_turn(ctx, "request_other_slots", doctor_name="Sami")).ctx
+    assert ctx.offered_slots[0] == first and {s["doctor_id"] for s in ctx.offered_slots} == {"7"}
+
+
+async def test_match_doctors_handles_spelling_titles_and_shared_names():
+    doctors = [{"doctor_id": str(i), "doctor_name": n} for i, n in enumerate(
+        ["DR. MOHAMED AL-HARBI", "Dr. Ahmed Salem", "Dr. Ahmed Nasser", "Dr. Hamed Zaki", "دكتورة سارة علي"])]
+
+    def ids(name):
+        return [d["doctor_id"] for d in match_doctors(name, doctors)]
+
+    assert ids("Dr Mohammed Alharbi") == ["0"]
+    assert ids("Ahmed") == ["1", "2"] and ids("Ahmed Nasser") == ["2"]
+    assert ids("الدكتورة سارة") == ["4"]
+    assert ids("Doctor") == [] and ids("Faisal") == [] and ids("Ahmed Faisal") == []

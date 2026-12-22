@@ -515,6 +515,41 @@ class HISClient:
             })
         return slots
 
+    async def _search_clinic_day(
+        self, doctors: list[dict[str, str]], day: date, deadline: float
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Open slots of all `doctors` on `day`, a few doctors at a time.
+        Returns (slots, doctors that could not be checked). One slow or
+        failing doctor must not lose the others; raises only if none answered."""
+        gate = asyncio.Semaphore(LIMITS.slot_search_concurrency)
+
+        async def search(doctor: dict[str, str]) -> list[dict[str, Any]]:
+            async with gate:
+                return await self._search_doctor_day(doctor, day)
+
+        tasks = [asyncio.create_task(search(d)) for d in doctors]
+        try:
+            await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            for task in tasks:
+                task.cancel()  # no effect on finished searches
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        slots: list[dict[str, Any]] = []
+        unchecked = 0
+        for result in results:
+            if isinstance(result, (HISUnavailableError, asyncio.CancelledError)):
+                unchecked += 1
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                slots.extend(result)
+        if unchecked:
+            logger.warning("Slot search %s: %d of %d doctors could not be checked", day, unchecked, len(doctors))
+        if unchecked == len(doctors):
+            raise HISUnavailableError("Slot search failed for every doctor")
+        return slots, unchecked
+
     async def get_available_slots(
         self,
         specialty_id: str,
@@ -522,14 +557,21 @@ class HISClient:
         doctor_id: Optional[str] = None,
         preferred_date: Optional[str] = None,
         *,
+        doctor_ids: tuple[str, ...] = (),
         time_of_day: Optional[str] = None,
         limit: int = LIMITS.max_slot_offers,
         exclude_slot_ids: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Earliest open slots from `preferred_date` (default today), looking
-        up to LIMITS.slot_search_days ahead. The gateway has no payer filter
-        yet, so `payer_type` is accepted but not applied."""
-        if doctor_id:
+        up to LIMITS.slot_search_days ahead. Checks every doctor in the clinic,
+        or only `doctor_ids` / `doctor_id` when given. The gateway has no payer
+        filter yet, so `payer_type` is accepted but not applied.
+
+        An empty list means every doctor was checked and nothing is open; if
+        some could not be checked in time it raises HISUnavailableError."""
+        if doctor_ids:
+            doctors = [d for d in await self.list_doctors(specialty_id) if d["doctor_id"] in doctor_ids]
+        elif doctor_id:
             doctor = await self.find_doctor(doctor_id, specialty_id)
             if doctor is None:
                 # Booking needs the doctor's department code; without it we cannot hold a slot.
@@ -549,11 +591,14 @@ class HISClient:
                 start_day = today
 
         now = riyadh_now()
+        deadline = time.monotonic() + LIMITS.slot_search_budget_seconds
+        unchecked = 0
         for offset in range(LIMITS.slot_search_days):
             day = start_day + timedelta(days=offset)
-            per_doctor = await asyncio.gather(*(self._search_doctor_day(d, day) for d in doctors[:10]))
+            slots, missed = await self._search_clinic_day(doctors, day, deadline)
+            unchecked += missed
             candidates = [
-                s for slots in per_doctor for s in slots
+                s for s in slots
                 if s["slot_id"] not in exclude_slot_ids
                 and parse_local(s["start_time"]) > now
                 and _matches_time_of_day(s["start_time"], time_of_day)
@@ -561,6 +606,8 @@ class HISClient:
             if candidates:
                 candidates.sort(key=lambda s: s["start_time"])
                 return _spread_by_doctor(candidates, limit)
+        if unchecked:
+            raise HISUnavailableError("No open slot found, but some doctors could not be checked")
         return []
 
     # ------------------------------------------------------------------- #

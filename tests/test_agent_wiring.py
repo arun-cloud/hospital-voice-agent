@@ -89,3 +89,25 @@ async def test_mobile_digits_come_from_the_callers_turn_not_the_model():
     agent.call.add_user_turn("Seven six eight. One four three six four.")
     await agent.submit_new_patient_details(None, mobile="05768414364")
     assert agent.call.ctx.new_patient["mobile"] == "0576814364" and agent.call.user_turns == []
+
+
+@pytest.mark.parametrize("language,word", [("en", "One moment"), ("ar", "لحظة")])
+async def test_slot_search_plays_a_wait_message_in_the_callers_language(language, word):
+    from contextlib import asynccontextmanager
+
+    fillers = []
+
+    class RunCtx:
+        @asynccontextmanager
+        async def with_filler(self, source, *, delay):
+            fillers.append((source, delay))
+            yield
+
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    await agent.on_enter()
+    await agent.select_language_and_intent(None, language=language, intent="book")
+    agent.call.ctx = agent.call.ctx.evolve(
+        state=CallState.NARROW_CLINICAL_NEED, departments=tuple(FakeGateway().departments))
+    await agent.select_clinical_need(RunCtx(), specialty_id="10")
+    assert agent.call.ctx.state == CallState.FETCH_SLOTS
+    assert len(fillers) == 1 and fillers[0][0].startswith(word) and fillers[0][1] > 0

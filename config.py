@@ -237,9 +237,13 @@ STATE_GUIDANCE: dict["CallState", str] = {
     ),
     CallState.NARROW_CLINICAL_NEED: (
         "Find out which clinic the patient needs. If a recent visit is listed below, first offer "
-        "a follow-up with the same doctor and clinic. Otherwise ask what the problem is and map it "
-        "to ONE clinic from the list below, confirm it with the caller, then call "
-        "select_clinical_need. Do not read the whole list or the IDs. No medical advice."
+        "a follow-up with the same doctor and clinic. Otherwise ask one short question: 'What would "
+        "you like to see the doctor about?' / 'وش السبب اللي تبغى تشوف الدكتور عشانه؟'. Choose the ONE "
+        "clinic from the list below that fits, check it with the caller ('That would be our "
+        "Dermatology clinic, is that right?'), then call select_clinical_need. Always pass symptoms "
+        "if they described a problem, and doctor_name if they asked for a doctor. If they already "
+        "said the reason or the clinic, do not ask for it again. Do not read out the whole list or "
+        "the IDs. No medical advice."
     ),
     CallState.SAFETY_CHECK: (
         "Ask exactly one question, in the caller's language: 'Do you have any trouble breathing, "
@@ -247,13 +251,23 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "with severe=true or false. No medical advice."
     ),
     CallState.FETCH_SLOTS: (
-        "Offer the slots listed below (at most two), as day, date and time with the doctor's name. "
-        "When the caller picks one call select_slot with its number. If none suit, ask for a "
-        "preferred day and call request_other_slots."
+        "Offer only the options listed below, in one sentence, each with the doctor's name, day, date "
+        "and time, then ask which one they prefer, e.g. 'I have Dr. Ahmed on Sunday at 5 PM, or "
+        "Dr. Sara on Monday at 6:30 PM. Which one do you prefer?' / 'عندي دكتور أحمد يوم الأحد الساعة "
+        "خمسة العصر، أو دكتورة سارة يوم الاثنين الساعة ستة ونص المغرب. أي موعد يناسبك؟'. Never say "
+        "'option 1' or 'slot'. When they pick one, call select_slot with its number. If none suit, "
+        "ask which day or time is better and call request_other_slots. If they ask for a certain "
+        "doctor, call request_other_slots with doctor_name."
     ),
     CallState.CONFIRM_BOOKING: (
-        "The slot is held for two minutes. Read back the doctor, clinic, date and time and the "
-        "payment mode below, then ask the caller to confirm. Call confirm_action with their answer."
+        "The time is held for two minutes but is NOT booked yet. Read back ALL the details below in "
+        "one or two short sentences: the patient's name, doctor, clinic, day, date and time, and how "
+        "they will pay. Use the payment mode given below, not the one in the example. Then ask for a "
+        "clear yes or no, e.g. 'So that's an appointment for Ahmed "
+        "Al-Harbi with Dr. Sara in Dermatology, on Sunday 13 December at 5 PM, and you'll pay at the "
+        "hospital. Shall I book it?' / 'يعني الموعد باسم أحمد الحربي مع الدكتورة سارة في عيادة الجلدية، "
+        "يوم الأحد ١٣ ديسمبر الساعة خمسة العصر، والدفع في المستشفى. أأكد الحجز؟'. Call confirm_action "
+        "with their answer. Never say it is booked before that."
     ),
     CallState.FETCH_UPCOMING_APPOINTMENTS: (
         "Read the upcoming appointments listed below (doctor, date, time) and ask which one they "
@@ -483,6 +497,9 @@ class OperationalLimits:
     max_nlu_failures: int = 3          # unparseable answers in a row -> handoff
     max_slot_offers: int = 2
     slot_search_days: int = 14         # how far ahead to look for open slots
+    slot_search_concurrency: int = 10  # doctors checked at the same time (protects the HIS database)
+    slot_search_budget_seconds: float = 10.0  # longest the caller waits for one slot search
+    slot_search_filler_delay_seconds: float = 1.5  # silence before "one moment, please"
     otp_length: int = int(_optional_env("OTP_LENGTH", "4"))
     slot_hold_duration_seconds: int = 120
     modification_cutoff_hours: int = 24
@@ -500,6 +517,12 @@ PII_LOG_REDACT_FIELDS: tuple[str, ...] = (
     "iqama", "mrn", "PatientMRN", "full_name", "PatientName", "otp", "otp_code",
     "dob", "date_of_birth",
 )
+
+# Spoken only when a slot search keeps the caller waiting.
+SLOT_SEARCH_FILLER: dict[Language, str] = {
+    Language.ENGLISH: "One moment please, I'm checking the available times.",
+    Language.ARABIC: "لحظة من فضلك، أشيّك لك على المواعيد المتاحة.",
+}
 
 # DTMF keypad: digit -> language at the greeting.
 DTMF_LANGUAGE: dict[str, Language] = {"1": Language.ARABIC, "2": Language.ENGLISH}

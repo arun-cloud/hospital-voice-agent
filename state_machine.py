@@ -29,6 +29,7 @@ import re
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from typing import Any, Awaitable, Callable, Optional
 
 from config import (
@@ -168,6 +169,8 @@ class CallContext:
     specialty_id: Optional[str] = None
     specialty_name: Optional[str] = None
     doctor_id: Optional[str] = None
+    asked_doctor: Optional[str] = None  # doctor name the caller asked for
+    asked_doctor_ids: tuple[str, ...] = ()  # doctors in the clinic matching that name
     preferred_date: Optional[str] = None
     time_of_day: Optional[str] = None
     offered_slots: tuple[dict[str, Any], ...] = ()
@@ -300,6 +303,32 @@ def _parse_option(value: Any, options: tuple[dict[str, Any], ...], id_key: str) 
 _AR_DAYS = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
 _AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
               "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+
+
+_DOCTOR_TITLES = frozenset({"dr", "doctor", "prof", "professor", "al", "el", "دكتور", "دكتورة", "الدكتور", "الدكتورة", "د"})
+_ANY_DOCTOR = frozenset({"any", "anyone", "any doctor"})
+
+
+def _name_words(name: str) -> list[str]:
+    words = re.sub(r"[^\w]+|_", " ", name.lower()).split()
+    return [w for w in words if w not in _DOCTOR_TITLES]
+
+
+def match_doctors(name: str, doctors: list[dict[str, str]]) -> tuple[dict[str, str], ...]:
+    """Doctors whose name fits what the caller said. Every word said must be
+    close to a word of the name, so 'Mohammed' finds 'Mohamed'. Returns the
+    best matches: more than one when the name is shared (two Dr. Ahmeds)."""
+    said = _name_words(name)
+    if not said:
+        return ()
+    scored = []
+    for doctor in doctors:
+        words = _name_words(doctor.get("doctor_name") or "")
+        closest = [max((SequenceMatcher(None, w, x).ratio() for x in words), default=0.0) for w in said]
+        if min(closest) >= 0.8:
+            scored.append((sum(closest) / len(closest), doctor))
+    best = max((score for score, _ in scored), default=0.0)
+    return tuple(doctor for score, doctor in scored if score >= best - 0.05)
 
 
 def _lang(ctx: "CallContext") -> str:
@@ -561,6 +590,8 @@ class HospitalFSM:
             lines.append(self._payment_line(ctx))
         elif ctx.state in (CallState.CONFIRM_BOOKING, CallState.CONFIRM_RESCHEDULE) and ctx.selected_slot:
             slot = ctx.selected_slot
+            if ctx.state == CallState.CONFIRM_BOOKING and ctx.patient_name:
+                lines.append(f"Patient: {ctx.patient_name}")
             if ctx.state == CallState.CONFIRM_RESCHEDULE and ctx.target_appointment:
                 lines.append(f"OLD: {speak_time(ctx.target_appointment['start_time'], _lang(ctx))}")
                 lines.append(f"NEW: {slot.get('doctor_name')}, {speak_time(slot['start_time'], _lang(ctx))}")
@@ -764,7 +795,8 @@ class HospitalFSM:
     @staticmethod
     def _reset_transaction(ctx: CallContext) -> CallContext:
         return ctx.evolve(
-            specialty_id=None, specialty_name=None, doctor_id=None, preferred_date=None,
+            specialty_id=None, specialty_name=None, doctor_id=None, asked_doctor=None,
+            asked_doctor_ids=(), preferred_date=None,
             time_of_day=None, offered_slots=(), rejected_slot_ids=frozenset(), selected_slot=None,
             hold_id=None, upcoming=(), target_appointment=None, cancellation_reason=None,
             confirmed_appointment_id=None, booking_reference=None, self_pay_notice=False,
@@ -1256,6 +1288,7 @@ class HospitalFSM:
         specialty_id: Optional[str] = None,
         use_recent_visit: bool = False,
         symptoms: Optional[str] = None,
+        doctor_name: Optional[str] = None,
         **_: Any,
     ) -> TurnResult:
         if symptoms and self._escalation.contains_emergency_language(symptoms, ctx.language):
@@ -1277,7 +1310,10 @@ class HospitalFSM:
                 return await self._nlu_failure(ctx, "That clinic is not in the list. Confirm one clinic from the list.")
             dept_id, dept_name = dept["department_id"], dept["department_name"]
 
-        ctx = ctx.evolve(specialty_id=dept_id, specialty_name=dept_name, doctor_id=doctor_id, nlu_failures=0)
+        ctx = ctx.evolve(specialty_id=dept_id, specialty_name=dept_name, doctor_id=doctor_id,
+                         asked_doctor=None, asked_doctor_ids=(), nlu_failures=0)
+        if doctor_id is None:
+            ctx = await self._apply_asked_doctor(ctx, doctor_name)
         if symptoms and symptoms.strip():
             logger.info("Session %s: safety check asked", ctx.session_id)
             return self._result(ctx.evolve(state=CallState.SAFETY_CHECK))
@@ -1285,7 +1321,33 @@ class HospitalFSM:
 
     async def _continue_to_slots(self, ctx: CallContext) -> TurnResult:
         ctx = await self._stage2_eligibility(ctx, self._now().date().isoformat())
-        return await self._fetch_slots(ctx)
+        return await self._fetch_slots(ctx, await self._doctor_not_found_note(ctx))
+
+    async def _apply_asked_doctor(self, ctx: CallContext, doctor_name: Optional[str]) -> CallContext:
+        """Limit the slot search to the doctor the caller named; 'any' lifts the limit."""
+        name = " ".join((doctor_name or "").split())
+        if not name:
+            return ctx
+        if name.lower() in _ANY_DOCTOR:
+            return ctx.evolve(doctor_id=None, asked_doctor=None, asked_doctor_ids=())
+        matches = match_doctors(name, await self._gw.list_doctors(ctx.specialty_id or ""))
+        logger.info("Session %s: caller asked for a doctor by name, %d match(es)", ctx.session_id, len(matches))
+        if not matches:
+            # Keep any earlier doctor choice; the note tells the caller.
+            return ctx.evolve(asked_doctor=name, asked_doctor_ids=())
+        return ctx.evolve(doctor_id=None, asked_doctor=name,
+                          asked_doctor_ids=tuple(d["doctor_id"] for d in matches))
+
+    async def _doctor_not_found_note(self, ctx: CallContext) -> str:
+        if not ctx.asked_doctor or ctx.asked_doctor_ids:
+            return ""
+        names = "; ".join(d["doctor_name"] for d in await self._gw.list_doctors(ctx.specialty_id or ""))
+        return (
+            f"No doctor called '{ctx.asked_doctor}' was matched in this clinic. Doctors here: {names}. If one "
+            "of these is clearly the doctor they meant, call request_other_slots with doctor_name exactly as "
+            "written here. Otherwise tell the caller you could not find that doctor in this clinic and offer "
+            "the options below. Do not read out the list of doctors."
+        )
 
     async def _submit_safety_answer(self, ctx: CallContext, severe: Optional[bool] = None, **_: Any) -> TurnResult:
         if severe is None:
@@ -1306,16 +1368,25 @@ class HospitalFSM:
             return ctx.evolve(eligibility_ref=result.get("eligibility_ref"))
         return ctx.evolve(payment_mode=PaymentMode.CASH, self_pay_notice=True, eligibility_ref=None)
 
-    async def _fetch_slots(self, ctx: CallContext, note: str = "") -> TurnResult:
-        slots = await self._gw.get_available_slots(
+    async def _search_slots(self, ctx: CallContext) -> list[dict[str, Any]]:
+        return await self._gw.get_available_slots(
             ctx.specialty_id or "",
             ctx.payment_mode.value,
             ctx.doctor_id,
             ctx.preferred_date,
+            doctor_ids=ctx.asked_doctor_ids,
             time_of_day=ctx.time_of_day,
             limit=LIMITS.max_slot_offers,
             exclude_slot_ids=ctx.rejected_slot_ids,
         )
+
+    async def _fetch_slots(self, ctx: CallContext, note: str = "") -> TurnResult:
+        slots = await self._search_slots(ctx)
+        if not slots and ctx.asked_doctor_ids:
+            note = (f"{note} {ctx.asked_doctor} has no other open times that fit. Say so, then offer "
+                    "these times with other doctors in the same clinic.").strip()
+            ctx = ctx.evolve(asked_doctor=None, asked_doctor_ids=())
+            slots = await self._search_slots(ctx)
         if not slots:
             return await self._handoff(
                 ctx,
@@ -1326,19 +1397,28 @@ class HospitalFSM:
         return self._result(ctx, note)
 
     async def _request_other_slots(
-        self, ctx: CallContext, preferred_date: Optional[str] = None, time_of_day: Optional[str] = None, **_: Any
+        self, ctx: CallContext, preferred_date: Optional[str] = None, time_of_day: Optional[str] = None,
+        doctor_name: Optional[str] = None, **_: Any
     ) -> TurnResult:
+        if doctor_name and ctx.intent == CallIntent.RESCHEDULE:
+            return self._result(ctx, "An appointment can only be moved with the same doctor. Say so, and offer "
+                                     "these options or ask for another day.")
         previous = ctx
+        if doctor_name:
+            ctx = await self._apply_asked_doctor(ctx, doctor_name)
+            not_found = await self._doctor_not_found_note(ctx)
+            if not_found:
+                return self._result(previous, not_found)
         ctx = ctx.evolve(
             preferred_date=self._clean_date(preferred_date) or ctx.preferred_date,
             time_of_day=self._clean_time_of_day(time_of_day),
-            rejected_slot_ids=ctx.rejected_slot_ids | {s["slot_id"] for s in ctx.offered_slots},
+            # Asking for a doctor is not turning down that doctor's offered time.
+            rejected_slot_ids=ctx.rejected_slot_ids | {
+                s["slot_id"] for s in ctx.offered_slots if not doctor_name or s["doctor_id"] not in ctx.asked_doctor_ids
+            },
             nlu_failures=0,
         )
-        slots = await self._gw.get_available_slots(
-            ctx.specialty_id or "", ctx.payment_mode.value, ctx.doctor_id, ctx.preferred_date,
-            time_of_day=ctx.time_of_day, limit=LIMITS.max_slot_offers, exclude_slot_ids=ctx.rejected_slot_ids,
-        )
+        slots = await self._search_slots(ctx)
         if not slots:
             return self._result(previous, "No other slots match that preference. Offer the same options again.")
         return self._result(ctx.evolve(offered_slots=tuple(slots)), "New options found.")
@@ -1357,7 +1437,7 @@ class HospitalFSM:
                 session_id=ctx.session_id,
                 language=(ctx.language or Language.ENGLISH).value,
                 rescheduled_from=ctx.target_appointment["appointment_id"] if rescheduling else None,
-                visit_type="follow_up" if ctx.doctor_id and ctx.recent_visit else "new",
+                visit_type="follow_up" if self._is_follow_up(ctx, slot) else "new",
             )
         except SlotUnavailableError as exc:
             logger.info("Session %s: slot conflict on hold (%s)", ctx.session_id, exc.code)
@@ -1374,6 +1454,13 @@ class HospitalFSM:
             ctx = await self._stage2_eligibility(ctx, slot["start_time"][:10])
             return self._result(ctx.evolve(state=CallState.CONFIRM_RESCHEDULE))
         return self._result(ctx.evolve(state=CallState.CONFIRM_BOOKING))
+
+    @staticmethod
+    def _is_follow_up(ctx: CallContext, slot: dict[str, Any]) -> bool:
+        """A repeat visit to the recent doctor, whether offered or asked for by name."""
+        if not ctx.recent_visit:
+            return False
+        return bool(ctx.doctor_id) or slot["doctor_id"] == ctx.recent_visit.get("doctor_id")
 
     async def _confirm_action(self, ctx: CallContext, confirmed: bool = False, **_: Any) -> TurnResult:
         if ctx.state == CallState.CONFIRM_BOOKING:

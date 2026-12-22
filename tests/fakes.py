@@ -42,6 +42,11 @@ class FakeGateway:
             {"department_id": "10", "department_name": "Cardiology"},
             {"department_id": "20", "department_name": "Dermatology"},
         ]
+        self.doctors = [
+            {"doctor_id": "7", "doctor_name": "Dr. Sami", "department_id": "10"},
+            {"doctor_id": "8", "doctor_name": "Dr. Lina", "department_id": "10"},
+            {"doctor_id": "9", "doctor_name": "Dr. Omar", "department_id": "10"},
+        ]
         self.slots = [
             {"slot_id": "7|" + at(26), "doctor_id": "7", "doctor_name": "Dr. Sami", "department_id": "10", "start_time": at(26), "end_time": None},
             {"slot_id": "7|" + at(27), "doctor_id": "7", "doctor_name": "Dr. Sami", "department_id": "10", "start_time": at(27), "end_time": None},
@@ -86,11 +91,15 @@ class FakeGateway:
     async def list_departments(self) -> list[dict[str, str]]:
         return list(self.departments)
 
+    async def list_doctors(self, department_id: str) -> list[dict[str, str]]:
+        return self.doctors
+
     async def get_available_slots(self, specialty_id, payer_type, doctor_id=None, preferred_date=None, *,
-                                  time_of_day=None, limit=2, exclude_slot_ids=frozenset()):
+                                  doctor_ids=(), time_of_day=None, limit=2, exclude_slot_ids=frozenset()):
         self.calls.append(("slots", (specialty_id, payer_type, doctor_id, preferred_date)))
         out = [s for s in self.slots if s["slot_id"] not in exclude_slot_ids
-               and (doctor_id is None or s["doctor_id"] == doctor_id)]
+               and (doctor_id is None or s["doctor_id"] == doctor_id)
+               and (not doctor_ids or s["doctor_id"] in doctor_ids)]
         return out[:limit]
 
     async def hold_slot(self, slot, patient, *, ttl_seconds=120, session_id="", language="en",

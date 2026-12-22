@@ -1,10 +1,14 @@
+import asyncio
 import json
 import logging
+import time
+from dataclasses import replace
 
 import httpx
 import pytest
 
-from config import HISConfig
+import his_client
+from config import LIMITS, HISConfig
 from his_client import HISClient, HISUnavailableError, SlotUnavailableError
 from fakes import make_valid_id
 
@@ -192,3 +196,87 @@ async def test_reschedule_search_resolves_doctor_department():
     async with client_with(handler) as his:
         slots = await his.get_available_slots("", "CASH", doctor_id="103", preferred_date="2099-01-05")
     assert slots[0]["department_id"] == "2" and slots[0]["doctor_name"] == "B"
+
+
+def clinic(n, slots_for):
+    """A clinic with doctors 1..n. `slots_for(doctor, day)` -> start times, or an int HTTP status."""
+    stats = {"searched": [], "active": 0, "peak": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        if request.url.path == "/api/v1/doctors":
+            return httpx.Response(200, json=[
+                {"doctor_id": str(i), "doctor_name": f"Dr. {i}", "department_id": "10"} for i in range(1, n + 1)])
+        doctor, day = int(params["doctor_id"]), params["appointmentDate"]
+        stats["searched"].append((doctor, day))
+        stats["active"] += 1
+        stats["peak"] = max(stats["peak"], stats["active"])
+        try:
+            await asyncio.sleep(0.002)
+            found = slots_for(doctor, day)
+            if asyncio.iscoroutine(found):
+                found = await found
+        finally:
+            stats["active"] -= 1
+        if isinstance(found, int):
+            return httpx.Response(found)
+        return httpx.Response(200, json=[
+            {"date": f"{day}T00:00:00", "startTime": f"{t}:00", "endTime": None, "isAvailable": True} for t in found])
+
+    return handler, stats
+
+
+async def test_slot_search_checks_every_doctor_in_the_clinic():
+    handler, stats = clinic(25, lambda doc, day: ["09:00"] if doc == 23 else [])
+    async with client_with(handler) as his:
+        slots = await his.get_available_slots("10", "CASH", preferred_date="2099-01-05")
+    assert [s["doctor_id"] for s in slots] == ["23"]
+    assert sorted(d for d, _ in stats["searched"]) == list(range(1, 26))
+    assert stats["peak"] <= LIMITS.slot_search_concurrency
+
+
+async def test_slot_search_offers_only_the_earliest_of_many():
+    handler, _ = clinic(25, lambda doc, day: [f"{8 + doc // 5:02d}:00"])
+    async with client_with(handler) as his:
+        slots = await his.get_available_slots("10", "CASH", preferred_date="2099-01-05")
+    assert [s["start_time"][11:] for s in slots] == ["08:00", "09:00"]
+
+
+async def test_slot_search_for_named_doctors_checks_only_them():
+    handler, stats = clinic(25, lambda doc, day: ["09:00"])
+    async with client_with(handler) as his:
+        slots = await his.get_available_slots("10", "CASH", preferred_date="2099-01-05", doctor_ids=("12",))
+    assert [s["doctor_id"] for s in slots] == ["12"] and stats["searched"] == [(12, "2099-01-05")]
+
+
+async def test_one_failing_doctor_does_not_lose_the_others():
+    handler, _ = clinic(12, lambda doc, day: 500 if doc == 3 else (["09:00"] if doc == 11 else []))
+    async with client_with(handler) as his:
+        slots = await his.get_available_slots("10", "CASH", preferred_date="2099-01-05")
+    assert [s["doctor_id"] for s in slots] == ["11"]
+
+
+async def test_never_says_no_slots_when_a_doctor_could_not_be_checked():
+    handler, _ = clinic(12, lambda doc, day: 500 if doc == 3 else [])
+    async with client_with(handler) as his:
+        with pytest.raises(HISUnavailableError):
+            await his.get_available_slots("10", "CASH", preferred_date="2099-01-05")
+
+
+async def test_slot_search_stops_at_the_time_budget(monkeypatch):
+    monkeypatch.setattr(his_client, "LIMITS", replace(LIMITS, slot_search_budget_seconds=0.3))
+
+    async def slow():
+        await asyncio.sleep(30)
+        return []
+
+    handler, _ = clinic(12, lambda doc, day: slow() if doc == 1 else ["09:00"])
+    started = time.monotonic()
+    async with client_with(handler) as his:
+        slots = await his.get_available_slots("10", "CASH", preferred_date="2099-01-05")
+    assert slots and time.monotonic() - started < 3  # offers what the others answered
+
+    handler, _ = clinic(2, lambda doc, day: slow())
+    async with client_with(handler) as his:
+        with pytest.raises(HISUnavailableError):
+            await his.get_available_slots("10", "CASH", preferred_date="2099-01-05")

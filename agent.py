@@ -55,7 +55,9 @@ from config import (
     GREETING_STT_LANGUAGE,
     HOSPITAL_NAME,
     HOSPITAL_NAME_AR,
+    LIMITS,
     LLM_SETTINGS,
+    SLOT_SEARCH_FILLER,
     STT_KEYTERMS_AR,
     STT_KEYTERMS_EN,
     SYSTEM_PROMPTS,
@@ -149,6 +151,15 @@ class HospitalAgent(Agent):
             result = await self.call.fsm.handle_turn(self.call.ctx, action, **args)
             await self.apply(result)
             return result.say
+
+    async def act_with_filler(self, run_ctx: Optional[RunContext], action: str, **args: Any) -> str:
+        """`act` for steps that may search slots: if it takes long, tell the
+        caller to wait instead of leaving silence on the line."""
+        if run_ctx is None:  # called directly, outside a live session
+            return await self.act(action, **args)
+        filler = SLOT_SEARCH_FILLER[self.call.ctx.language or Language.ENGLISH]
+        async with run_ctx.with_filler(filler, delay=LIMITS.slot_search_filler_delay_seconds):
+            return await self.act(action, **args)
 
     async def apply(self, result: TurnResult) -> None:
         old = self.call.ctx
@@ -311,6 +322,7 @@ class HospitalAgent(Agent):
         specialty_id: Optional[str] = None,
         use_recent_visit: bool = False,
         symptoms: Optional[str] = None,
+        doctor_name: Optional[str] = None,
     ) -> str:
         """Record which clinic the patient needs, after the caller agreed to it.
 
@@ -318,9 +330,11 @@ class HospitalAgent(Agent):
             specialty_id: The clinic id from the clinic list in CURRENT STEP.
             use_recent_visit: True if the caller wants a follow-up with their recent clinic/doctor.
             symptoms: A short summary of the problem the caller described, if any.
+            doctor_name: The doctor the caller asked for, if any, in English letters without "Dr".
         """
-        return await self.act(
-            "select_clinical_need", specialty_id=specialty_id, use_recent_visit=use_recent_visit, symptoms=symptoms
+        return await self.act_with_filler(
+            run_ctx, "select_clinical_need", specialty_id=specialty_id, use_recent_visit=use_recent_visit,
+            symptoms=symptoms, doctor_name=doctor_name,
         )
 
     @function_tool()
@@ -330,19 +344,28 @@ class HospitalAgent(Agent):
         Args:
             severe: True if they have trouble breathing, chest pain, or anything severe now.
         """
-        return await self.act("submit_safety_answer", severe=severe)
+        return await self.act_with_filler(run_ctx, "submit_safety_answer", severe=severe)
 
     @function_tool()
     async def request_other_slots(
-        self, run_ctx: RunContext, preferred_date: Optional[str] = None, time_of_day: Optional[str] = None
+        self,
+        run_ctx: RunContext,
+        preferred_date: Optional[str] = None,
+        time_of_day: Optional[str] = None,
+        doctor_name: Optional[str] = None,
     ) -> str:
-        """Search again when none of the offered slots suit the caller.
+        """Search again when none of the offered slots suit the caller, or they want a certain doctor.
 
         Args:
             preferred_date: Preferred date as YYYY-MM-DD, if given.
             time_of_day: "morning", "afternoon" or "evening", if given.
+            doctor_name: The doctor the caller asks for, in English letters without "Dr"; "any" if
+                they now accept any doctor. Leave out if they did not mention a doctor.
         """
-        return await self.act("request_other_slots", preferred_date=preferred_date, time_of_day=time_of_day)
+        return await self.act_with_filler(
+            run_ctx, "request_other_slots", preferred_date=preferred_date, time_of_day=time_of_day,
+            doctor_name=doctor_name,
+        )
 
     @function_tool()
     async def select_slot(self, run_ctx: RunContext, option: int) -> str:
@@ -381,7 +404,9 @@ class HospitalAgent(Agent):
             preferred_date: Preferred date as YYYY-MM-DD, if given.
             time_of_day: "morning", "afternoon" or "evening", if given.
         """
-        return await self.act("submit_reschedule_preference", preferred_date=preferred_date, time_of_day=time_of_day)
+        return await self.act_with_filler(
+            run_ctx, "submit_reschedule_preference", preferred_date=preferred_date, time_of_day=time_of_day
+        )
 
     @function_tool()
     async def provide_cancellation_reason(
