@@ -11,12 +11,12 @@ When an endpoint is missing the agent never guesses: it hands the caller to rece
 | `nphies_site_eligibility` | `POST /api/v1/nphies/site-eligibility` | **Missing.** Agent falls back to CASH. |
 | `send_otp` / `verify_otp` | `POST /api/v1/auth/send-otp`, `/auth/verify-otp` | Exists as a **stub** (fixed code `123456`, accepted in every environment, no SMS sent). |
 | `create_patient` | `POST /api/v1/patients/register` | **Commented out.** New-patient calls end in reception handoff. |
-| `get_upcoming_appointments` | `GET /api/v1/appointments/upcoming` | Exists. SP rewritten on the local branch (see below). |
+| `get_upcoming_appointments` | `GET /api/v1/appointments/upcoming` | Exists. Returns confirmed bookings only, with doctor and clinic names (local branch; SP to deploy). |
 | `get_available_slots` | `GET /api/v1/doctors` + `GET /api/v1/slots/search` | Exists. No payer filter. |
 | `hold_slot` | `POST /api/v1/appointments/book` | Exists: a `pending` booking with a reservation **is** the hold. `reservationMinutes` added (agent sends 2). |
 | `release_hold` | `POST /api/v1/appointments/cancel` (reason `hold_released`) | Exists. Check `va_CancelBooking` accepts `pending` bookings. |
 | `commit_booking` | `POST /api/v1/appointments/confirm` | **Added** (local branch) + `va_ConfirmBooking` SP to review and deploy. |
-| `reschedule_appointment` | `POST /api/v1/appointments/reschedule` | **Missing.** Agent falls back to confirm-new-then-cancel-old (old is never touched if the new one fails). |
+| `reschedule_appointment` | `POST /api/v1/appointments/reschedule` | **Added.** Atomic swap (`va_RescheduleBooking`). A same-day move also needs the updated `va_CreateAppointment` (local branch; SP to deploy). |
 | `cancel_appointment` | `POST /api/v1/appointments/cancel` | Exists. |
 | `send_sms_notification` | SMS provider (`NOTIFICATION_*` env) | Agent-side. Needs provider credentials. |
 

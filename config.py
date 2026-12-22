@@ -270,11 +270,12 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "with their answer. Never say it is booked before that."
     ),
     CallState.FETCH_UPCOMING_APPOINTMENTS: (
-        "Read the upcoming appointments listed below (doctor, date, time) and ask which one they "
+        "Read the upcoming appointments listed below (doctor, clinic, date, time) and ask which one they "
         "mean. Call select_upcoming_appointment with its number."
     ),
     CallState.GATHER_RESCHEDULE_PREFERENCE: (
-        "Ask which day or time of day they would prefer for the new appointment, then call "
+        "If you have not yet said which appointment is being moved, say it first (doctor, day and "
+        "time, from below). Ask which day or time of day they would prefer for the new appointment, then call "
         "submit_reschedule_preference."
     ),
     CallState.CONFIRM_RESCHEDULE: (

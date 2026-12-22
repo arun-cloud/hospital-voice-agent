@@ -766,7 +766,7 @@ class HISClient:
         return {"cancelled": True, "appointment_id": str(appointment_id)}
 
     async def get_upcoming_appointments(self, mrn: str) -> list[dict[str, Any]]:
-        """Upcoming (future, not cancelled) appointments, nearest first.
+        """Upcoming (future, confirmed) appointments, nearest first.
         `mrn` is the gateway's patient id (the key va_Appointments uses)."""
         result = await self._request(
             "GET", "/api/v1/appointments/upcoming", params={"patient_id": mrn, "limit": 5}
@@ -782,7 +782,8 @@ class HISClient:
             if not isinstance(item, dict):
                 continue
             status = str(_get(item, "bookingStatus", "booking_status", "status", default="")).lower()
-            if status in ("cancelled", "canceled", "no_show", "completed", "expired"):
+            # "pending" is an unfinished slot hold, not an appointment.
+            if status in ("pending", "cancelled", "canceled", "no_show", "completed", "expired"):
                 continue
             start = _combine_date_time(
                 _get(item, "appointmentDate", "appointment_date"),

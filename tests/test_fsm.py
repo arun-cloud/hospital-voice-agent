@@ -754,6 +754,86 @@ async def test_reschedule_rechecks_nphies_for_new_date():
     assert gw.calls[-1] == ("nphies", ("10", at(26)[:10]))
 
 
+async def test_reschedule_rechecks_nphies_when_appointment_has_no_clinic():
+    """An appointment without a clinic must not skip the insurance check."""
+    fsm, gw, _ = build()
+    gw.coverage = {"inforce": True}
+    gw.site_eligibility = "out-network"
+    gw.upcoming = [{**_appointment(48), "doctor_name": "", "department_id": "", "department_name": ""}]
+    ctx = await verified(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_reschedule_preference")).ctx
+    r = await fsm.handle_turn(ctx, "select_slot", option=1)
+    assert ("nphies", ("10", at(26)[:10])) in gw.calls
+    assert r.ctx.payment_mode == PaymentMode.CASH and "Self-pay" in r.say
+
+
+async def test_reschedule_offers_other_times_when_asked_time_is_full():
+    fsm, gw, esc = build()
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent="reschedule")
+    r = await fsm.handle_turn(ctx, "submit_reschedule_preference", time_of_day="evening")
+    assert r.ctx.state == CallState.FETCH_SLOTS and not esc.events
+    assert "Nothing is open in the evening" in r.say
+    assert {s["doctor_id"] for s in r.ctx.offered_slots} == {"7"}, "must stay with the same doctor"
+
+
+async def test_reschedule_offers_earlier_times_when_nothing_from_asked_day():
+    fsm, gw, esc = build()
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent="reschedule")
+    r = await fsm.handle_turn(ctx, "submit_reschedule_preference", preferred_date="2027-01-20", time_of_day="morning")
+    assert r.ctx.state == CallState.FETCH_SLOTS and not esc.events
+    assert "earlier times" in r.say and "Nothing is open in the morning" not in r.say
+
+
+async def test_reschedule_with_no_open_times_at_all_goes_to_reception():
+    fsm, gw, esc = build()
+    gw.upcoming = [_appointment(48)]
+    gw.slots = []
+    ctx = await verified(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_reschedule_preference", time_of_day="morning")).ctx
+    assert ctx.state == CallState.HUMAN_RECEPTION_HANDOFF and esc.events
+
+
+async def test_reschedule_never_offers_the_current_time():
+    fsm, gw, _ = build()
+    gw.upcoming = [_appointment(26)]
+    ctx = await verified(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_reschedule_preference")).ctx
+    assert [s["start_time"] for s in ctx.offered_slots] == [at(27)]
+
+
+async def test_reschedule_names_the_appointment():
+    fsm, gw, _ = build()
+    gw.upcoming = [_appointment(48), {**_appointment(100), "appointment_id": "56", "doctor_name": "Dr. Lina"}]
+    ctx = await start(fsm, "reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_identifier", id_number=NID)).ctx
+    r = await fsm.handle_turn(ctx, "verify_dob", date_of_birth="1990-04-12")
+    assert "Dr. Sami, Cardiology" in r.say and "Dr. Lina, Cardiology" in r.say
+    r = await fsm.handle_turn(r.ctx, "select_upcoming_appointment", option=2)
+    assert "Appointment being moved: Dr. Lina, Cardiology" in r.say
+
+
+@pytest.mark.parametrize("sms_works", [True, False])
+@pytest.mark.parametrize("intent", ["book", "reschedule", "cancel"])
+async def test_sms_is_only_mentioned_when_it_was_sent(intent, sms_works):
+    fsm, gw, _ = build()
+    gw.sms_works = sms_works
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent=intent)
+    if intent == "cancel":
+        ctx = (await fsm.handle_turn(ctx, "provide_cancellation_reason", wants_reschedule_instead=False)).ctx
+    else:
+        action, args = (("select_clinical_need", {"specialty_id": "10"}) if intent == "book"
+                        else ("submit_reschedule_preference", {}))
+        ctx = (await fsm.handle_turn(ctx, action, **args)).ctx
+        ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    r = await fsm.handle_turn(ctx, "confirm_action", confirmed=True)
+    assert r.ctx.state == CallState.CLOSING
+    assert ("An SMS was sent" in r.say) is sms_works
+    assert ("No SMS was sent" in r.say) is not sms_works
+
+
 async def test_cancel_offers_pivot_then_cancels():
     fsm, gw, _ = build()
     gw.upcoming = [_appointment(48)]

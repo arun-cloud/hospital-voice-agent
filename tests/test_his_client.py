@@ -65,13 +65,25 @@ async def test_upcoming_parses_bare_list_and_filters():
          "slotStartTime": "09:00:00", "bookingStatus": "cancelled"},
         {"bookingId": 3, "patientId": "P1", "doctorId": "7", "appointmentDate": "2001-01-04T00:00:00",
          "slotStartTime": "09:00:00", "bookingStatus": "confirmed"},
+        {"bookingId": 4, "patientId": "P1", "doctorId": "7", "appointmentDate": "2099-01-03T00:00:00",
+         "slotStartTime": "09:00:00", "bookingStatus": "pending"},
     ]
     handler, seen = record({("GET", "/api/v1/appointments/upcoming"): (200, rows)})
     async with client_with(handler) as his:
         appts = await his.get_upcoming_appointments("P1")
-    assert [a["appointment_id"] for a in appts] == ["1"]
+    assert [a["appointment_id"] for a in appts] == ["1"], "no cancelled, past or unfinished (pending) bookings"
     assert appts[0]["start_time"] == "2099-01-05T10:30"
     assert seen[0][4]["patient_id"] == "P1"
+
+
+async def test_upcoming_reads_doctor_and_clinic_names():
+    rows = [{"bookingId": 1, "patientId": "P1", "doctorId": "7", "doctorName": "Dr. Sami", "departmentId": "10",
+             "departmentName": "Cardiology", "appointmentDate": "2099-01-05T00:00:00",
+             "slotStartTime": "10:30:00", "bookingStatus": "confirmed"}]
+    handler, _ = record({("GET", "/api/v1/appointments/upcoming"): (200, rows)})
+    async with client_with(handler) as his:
+        appt = (await his.get_upcoming_appointments("P1"))[0]
+    assert (appt["doctor_name"], appt["department_id"], appt["department_name"]) == ("Dr. Sami", "10", "Cardiology")
 
 
 SLOT = {"slot_id": "7|2099-01-05T10:30", "doctor_id": "7", "doctor_name": "Dr", "department_id": "10",

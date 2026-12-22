@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from his_client import RIYADH_TZ, SlotUnavailableError
+from his_client import RIYADH_TZ, SlotUnavailableError, _matches_time_of_day
 
 
 def make_valid_id(prefix: str) -> str:
@@ -57,6 +57,7 @@ class FakeGateway:
         self.taken_slot_ids: set[str] = set()
         self.commit_fails = False
         self.reschedule_fails = False
+        self.sms_works = True
         self.calls: list[tuple[str, Any]] = []
         self.holds: dict[str, dict[str, Any]] = {}
         self.released: list[str] = []
@@ -99,7 +100,9 @@ class FakeGateway:
         self.calls.append(("slots", (specialty_id, payer_type, doctor_id, preferred_date)))
         out = [s for s in self.slots if s["slot_id"] not in exclude_slot_ids
                and (doctor_id is None or s["doctor_id"] == doctor_id)
-               and (not doctor_ids or s["doctor_id"] in doctor_ids)]
+               and (not doctor_ids or s["doctor_id"] in doctor_ids)
+               and (not preferred_date or s["start_time"][:10] >= preferred_date)
+               and _matches_time_of_day(s["start_time"], time_of_day)]
         return out[:limit]
 
     async def hold_slot(self, slot, patient, *, ttl_seconds=120, session_id="", language="en",
@@ -137,5 +140,6 @@ class FakeGateway:
         return list(self.upcoming)
 
     async def send_sms_notification(self, mobile: str, template: str, data: dict[str, Any]) -> bool:
-        self.sms.append(template)
-        return True
+        if self.sms_works:
+            self.sms.append(template)
+        return self.sms_works

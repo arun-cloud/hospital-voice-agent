@@ -603,11 +603,11 @@ class HospitalFSM:
             lines.append(self._payment_line(ctx))
         elif ctx.state == CallState.FETCH_UPCOMING_APPOINTMENTS:
             for i, appt in enumerate(ctx.upcoming, 1):
-                who = appt.get("doctor_name") or appt.get("department_name") or "the clinic"
-                lines.append(f"Appointment {i}: {who}, {speak_time(appt['start_time'], _lang(ctx))}")
+                lines.append(f"Appointment {i}: {self._appointment_line(ctx, appt)}")
+        elif ctx.state == CallState.GATHER_RESCHEDULE_PREFERENCE and ctx.target_appointment:
+            lines.append(f"Appointment being moved: {self._appointment_line(ctx, ctx.target_appointment)}")
         elif ctx.state == CallState.CONFIRM_CANCEL and ctx.target_appointment:
-            appt = ctx.target_appointment
-            lines.append(f"Appointment: {appt.get('doctor_name') or 'the clinic'}, {speak_time(appt['start_time'], _lang(ctx))}")
+            lines.append(f"Appointment: {self._appointment_line(ctx, ctx.target_appointment)}")
         if ctx.booking_for_self is False and ctx.state in _PATIENT_DETAIL_STATES:
             lines.append(
                 "The caller is booking for SOMEONE ELSE (e.g. a family member). Ask for the "
@@ -624,6 +624,16 @@ class HospitalFSM:
         if allowed:
             lines.append("Tools you may call now: " + ", ".join(allowed))
         return "\n".join(line for line in lines if line)
+
+    @staticmethod
+    def _appointment_line(ctx: CallContext, appt: dict[str, Any]) -> str:
+        who = ", ".join(n for n in (appt.get("doctor_name"), appt.get("department_name")) if n) or "the clinic"
+        return f"{who}, {speak_time(appt['start_time'], _lang(ctx))}"
+
+    @staticmethod
+    def _sms_note(sent: bool) -> str:
+        """The caller must only hear about an SMS that really went out."""
+        return "An SMS was sent; mention it." if sent else "No SMS was sent; do not say that one was or will be."
 
     @staticmethod
     def _payment_line(ctx: CallContext) -> str:
@@ -1387,6 +1397,15 @@ class HospitalFSM:
                     "these times with other doctors in the same clinic.").strip()
             ctx = ctx.evolve(asked_doctor=None, asked_doctor_ids=())
             slots = await self._search_slots(ctx)
+        if not slots and ctx.time_of_day:
+            note = (f"{note} Nothing is open in the {ctx.time_of_day}. Say so, then offer these other "
+                    "times.").strip()
+            ctx = ctx.evolve(time_of_day=None)
+            slots = await self._search_slots(ctx)
+        if not slots and ctx.preferred_date:
+            note = "Nothing is open from the day they asked for. Say so, then offer these earlier times."
+            ctx = ctx.evolve(preferred_date=None)
+            slots = await self._search_slots(ctx)
         if not slots:
             return await self._handoff(
                 ctx,
@@ -1448,8 +1467,10 @@ class HospitalFSM:
 
         ctx = ctx.evolve(selected_slot=slot, hold_id=hold["hold_id"], nlu_failures=0)
         if rescheduling:
-            # Re-check NPHIES coverage against the NEW date.
-            ctx = ctx.evolve(payment_mode=PaymentMode.INSURANCE if ctx.coverage_inforce else PaymentMode.CASH,
+            # Re-check NPHIES coverage against the NEW date. The slot always carries its
+            # clinic; the appointment being moved may not.
+            ctx = ctx.evolve(specialty_id=slot.get("department_id") or ctx.specialty_id,
+                             payment_mode=PaymentMode.INSURANCE if ctx.coverage_inforce else PaymentMode.CASH,
                              self_pay_notice=False)
             ctx = await self._stage2_eligibility(ctx, slot["start_time"][:10])
             return self._result(ctx.evolve(state=CallState.CONFIRM_RESCHEDULE))
@@ -1498,12 +1519,12 @@ class HospitalFSM:
             hold_id=None,
         )
         logger.info("Session %s: booking committed (%s)", ctx.session_id, booking["appointment_id"])
-        await self._gw.send_sms_notification(ctx.mobile_on_file or "", "booking_confirmed", {
+        sms_sent = await self._gw.send_sms_notification(ctx.mobile_on_file or "", "booking_confirmed", {
             "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", ""), _lang(ctx)),
             "reference": booking.get("reference"), "language": (ctx.language or Language.ENGLISH).value,
         })
         ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="booked")
-        return self._result(ctx, "The appointment is booked and an SMS confirmation was sent. Tell the caller.")
+        return self._result(ctx, f"The appointment is booked. Tell the caller. {self._sms_note(sms_sent)}")
 
     # ------------------------------------------------------------------- #
     # Reschedule / cancel
@@ -1541,10 +1562,9 @@ class HospitalFSM:
                 "of the visit. Explain this policy before the transfer.",
             )
         if ctx.intent == CallIntent.RESCHEDULE:
-            return self._result(ctx.evolve(state=CallState.GATHER_RESCHEDULE_PREFERENCE),
-                                f"{note} Appointment found: {speak_time(appt['start_time'], _lang(ctx))}.".strip())
+            return self._result(ctx.evolve(state=CallState.GATHER_RESCHEDULE_PREFERENCE), note)
         return self._result(ctx.evolve(state=CallState.CAPTURE_CANCELLATION_REASON),
-                            f"{note} Appointment found: {speak_time(appt['start_time'], _lang(ctx))}.".strip())
+                            f"{note} Appointment found: {self._appointment_line(ctx, appt)}.".strip())
 
     @staticmethod
     def _clean_date(value: Optional[str]) -> Optional[str]:
@@ -1571,6 +1591,8 @@ class HospitalFSM:
             doctor_id=target.get("doctor_id") or None,
             specialty_id=target.get("department_id") or ctx.specialty_id,
             specialty_name=target.get("department_name") or ctx.specialty_name,
+            # Never offer the time they already have.
+            rejected_slot_ids=ctx.rejected_slot_ids | {f"{target.get('doctor_id')}|{target.get('start_time')}"},
             nlu_failures=0,
         )
         return await self._fetch_slots(ctx)
@@ -1592,12 +1614,12 @@ class HospitalFSM:
             hold_id=None,
         )
         logger.info("Session %s: reschedule committed (old %s -> new %s)", ctx.session_id, old_id, result["appointment_id"])
-        await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_rescheduled", {
+        sms_sent = await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_rescheduled", {
             "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", ""), _lang(ctx)),
             "reference": result.get("reference"), "language": (ctx.language or Language.ENGLISH).value,
         })
         ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="rescheduled")
-        return self._result(ctx, "The appointment has been moved and an SMS was sent. Tell the caller.")
+        return self._result(ctx, f"The appointment has been moved. Tell the caller. {self._sms_note(sms_sent)}")
 
     async def _provide_cancellation_reason(
         self, ctx: CallContext, wants_reschedule_instead: bool = False, reason: Optional[str] = None, **_: Any
@@ -1625,8 +1647,8 @@ class HospitalFSM:
             )
         ctx = ctx.evolve(state=CallState.CANCEL_COMMITTED)
         logger.info("Session %s: cancellation committed (%s)", ctx.session_id, appt.get("appointment_id"))
-        await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_cancelled", {
+        sms_sent = await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_cancelled", {
             "when": speak_time(appt.get("start_time", ""), _lang(ctx)), "language": (ctx.language or Language.ENGLISH).value,
         })
         ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="cancelled")
-        return self._result(ctx, "The appointment is cancelled and an SMS was sent. Tell the caller.")
+        return self._result(ctx, f"The appointment is cancelled. Tell the caller. {self._sms_note(sms_sent)}")
