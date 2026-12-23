@@ -17,6 +17,8 @@ Error model:
     HUMAN_RECEPTION_HANDOFF instead of crashing the call.
   - A slot that is taken between offer and hold raises `SlotUnavailableError`
     (the spec's "409 Conflict"), so the FSM can offer the next slot.
+  - Registering an ID that is on file with other details raises
+    `DuplicatePatientError`; the FSM sends the caller to reception.
   - Expected business outcomes (patient not found, wrong OTP, ...) are
     returned as values.
 
@@ -27,7 +29,7 @@ Gateway mapping (HisGateway, /api/v1):
   lookup_patient_and_eligibility -> POST /patients/lookup        (NEW, see backend notes)
   nphies_site_eligibility        -> POST /nphies/site-eligibility (NEW; falls back to "unknown")
   send_otp / verify_otp          -> POST /auth/send-otp, /auth/verify-otp
-  create_patient                 -> POST /patients/register      (currently commented out)
+  create_patient                 -> POST /patients/register      (same caller again -> same pending registration)
   get_upcoming_appointments      -> GET  /appointments/upcoming
   get_available_slots            -> GET  /doctors + GET /slots/search (per doctor, per day)
   hold_slot                      -> POST /appointments/book (creates a 'pending' booking whose
@@ -76,6 +78,11 @@ class SlotUnavailableError(Exception):
     def __init__(self, code: str, message: str = ""):
         super().__init__(message or code)
         self.code = code
+
+
+class DuplicatePatientError(Exception):
+    """The ID already belongs to a file or pending registration that does not
+    match what the caller gave (409 DUPLICATE_PATIENT). Not an outage."""
 
 
 SLOT_CONFLICT_CODES = frozenset({"SLOT_NOT_AVAILABLE", "SLOT_BUSY", "SLOT_UNAVAILABLE"})
@@ -416,10 +423,13 @@ class HISClient:
 
     async def create_patient(self, payload: dict[str, Any]) -> dict[str, Any]:
         """payload: full_name, date_of_birth (YYYY-MM-DD), mobile, national_id,
-        id_type, pdpl_consent (bool). Returns {"patient_id", "mrn"}."""
+        id_type, pdpl_consent (bool). Returns {"patient_id", "mrn"}. Raises
+        DuplicatePatientError when the ID is on file with other details."""
         result = await self._request("POST", "/api/v1/patients/register", json_body=payload)
         if not result.ok:
             self._require_endpoint(result, "create patient")
+            if result.error_code == "DUPLICATE_PATIENT":
+                raise DuplicatePatientError("ID is already on file with other details")
             raise HISUnavailableError(f"Create patient rejected: {result.error_code}")
         raw = result.data or {}
         return {

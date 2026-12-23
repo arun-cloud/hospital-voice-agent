@@ -111,6 +111,7 @@ class EscalationReason(str, Enum):
     ID_VALIDATION_FAILED = "id_validation_failed"
     MOBILE_VALIDATION_FAILED = "mobile_validation_failed"
     OTP_FAILED = "otp_failed"
+    REGISTRATION_MISMATCH = "registration_mismatch"
     NLU_RETRIES_EXHAUSTED = "nlu_retries_exhausted"
     CUTOFF_WINDOW = "within_24h_cutoff"
     CONSENT_DECLINED = "pdpl_consent_declined"

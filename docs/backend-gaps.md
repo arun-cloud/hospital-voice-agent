@@ -10,7 +10,7 @@ When an endpoint is missing the agent never guesses: it hands the caller to rece
 | `lookup_patient_and_eligibility` | `POST /api/v1/patients/lookup` | **Added** (local branch). Returns DOB. Stage-1 `coverage` is `null` until NPHIES is wired. |
 | `nphies_site_eligibility` | `POST /api/v1/nphies/site-eligibility` | **Missing.** Agent falls back to CASH. |
 | `send_otp` / `verify_otp` | `POST /api/v1/auth/send-otp`, `/auth/verify-otp` | Exists as a **stub** (fixed code `123456`, accepted in every environment, no SMS sent). |
-| `create_patient` | `POST /api/v1/patients/register` | **Commented out.** New-patient calls end in reception handoff. |
+| `create_patient` | `POST /api/v1/patients/register` | Exists. A second call by the same person (same ID, birth date and mobile) gets the same pending registration back; needs the updated `va_RegisterPatient` (local branch; SP to deploy). |
 | `get_upcoming_appointments` | `GET /api/v1/appointments/upcoming` | Exists. Returns confirmed bookings only, with doctor and clinic names (local branch; SP to deploy). |
 | `get_available_slots` | `GET /api/v1/doctors` + `GET /api/v1/slots/search` | Exists. No payer filter. |
 | `hold_slot` | `POST /api/v1/appointments/book` | Exists: a `pending` booking with a reservation **is** the hold. `reservationMinutes` added (agent sends 2). |
@@ -36,7 +36,8 @@ Response 200: `{ "appointment_id": 901, "booking_reference": "VA-..." }`; 409 `H
 
 ### `POST /api/v1/patients/register`
 Request: `{ "full_name", "date_of_birth": "YYYY-MM-DD", "mobile": "05XXXXXXXX", "national_id", "id_type", "pdpl_consent": true }`.
-Must reject when `pdpl_consent` is false or a file already exists for the ID (409 `DUPLICATE_PATIENT`).
+Must reject when `pdpl_consent` is false, or with 409 `DUPLICATE_PATIENT` when a file already exists for
+the ID or a pending registration for it has another birth date or mobile.
 `gender` and `nationality` are required by the current commented-out contract but the spec does
 not collect them on the call: make them optional or derive them later at reception.
 Response 201: `{ "patient_id", "mrn" }`.

@@ -46,7 +46,13 @@ from config import (
     PaymentMode,
 )
 from escalation import EscalationEngine, EscalationSignal
-from his_client import HISUnavailableError, SlotUnavailableError, parse_local, riyadh_now
+from his_client import (
+    DuplicatePatientError,
+    HISUnavailableError,
+    SlotUnavailableError,
+    parse_local,
+    riyadh_now,
+)
 from identifiers import extract_id_digits, extract_spoken_digits, mask_id, normalize_digits, to_ascii_digits, normalize_saudi_mobile, parse_dob, validate_saudi_id
 
 logger = logging.getLogger("state_machine")
@@ -1257,14 +1263,25 @@ class HospitalFSM:
 
         ctx = ctx.evolve(otp_challenge_id=None, nlu_failures=0)
         if ctx.otp_purpose == OtpPurpose.REGISTER_NEW:
-            created = await self._gw.create_patient({
-                "full_name": ctx.new_patient["full_name"],
-                "date_of_birth": ctx.new_patient["date_of_birth"],
-                "mobile": ctx.new_patient["mobile"],
-                "national_id": ctx.id_number,
-                "id_type": ctx.id_type,
-                "pdpl_consent": ctx.pdpl_consent,
-            })
+            try:
+                created = await self._gw.create_patient({
+                    "full_name": ctx.new_patient["full_name"],
+                    "date_of_birth": ctx.new_patient["date_of_birth"],
+                    "mobile": ctx.new_patient["mobile"],
+                    "national_id": ctx.id_number,
+                    "id_type": ctx.id_type,
+                    "pdpl_consent": ctx.pdpl_consent,
+                })
+            except DuplicatePatientError:
+                # The OTP proved the caller's own mobile, not that this ID is theirs.
+                return await self._handoff(
+                    ctx,
+                    EscalationSignal.for_reason(
+                        EscalationReason.REGISTRATION_MISMATCH, "ID already on file with other details"
+                    ),
+                    "The registration could not be completed. Say one short, neutral sentence that a "
+                    "receptionist will help with it; do not say that this ID is already registered.",
+                )
             ctx = ctx.evolve(
                 patient_found=True,
                 patient_id=created.get("patient_id") or None,
@@ -1273,7 +1290,7 @@ class HospitalFSM:
                 mobile_on_file=ctx.new_patient["mobile"],
                 dob_on_file=ctx.new_patient["date_of_birth"],
             )
-            logger.info("Session %s: new patient file created", ctx.session_id)
+            logger.info("Session %s: new patient registration ready", ctx.session_id)
         logger.info("Session %s: identity verified by OTP", ctx.session_id)
         return await self._route_verified(ctx.evolve(is_verified=True))
 

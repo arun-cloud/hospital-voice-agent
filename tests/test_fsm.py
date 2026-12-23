@@ -535,6 +535,26 @@ async def test_new_patient_id_with_file_and_wrong_dob_sends_code_to_file_mobile(
     assert not any(c[0] == "create_patient" for c in gw.calls)
 
 
+async def test_registration_with_other_details_goes_to_reception_not_outage():
+    from his_client import DuplicatePatientError
+
+    fsm, gw, esc = build()
+
+    async def refuse(_):
+        raise DuplicatePatientError("other details")
+
+    gw.create_patient = refuse
+    ctx = await _new_patient_details(fsm)
+    for details in ({"full_name": "John Doe"}, {"date_of_birth": "1984-01-01"},
+                    {"id_number": make_valid_id("2")}, {"mobile": "0501112222"}, {"mobile_confirmed": True}):
+        ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", **details)).ctx
+    r = await fsm.handle_turn(ctx, "verify_otp_code", code="1234")
+    assert r.ctx.state == CallState.HUMAN_RECEPTION_HANDOFF
+    assert not r.ctx.is_verified and r.ctx.patient_id is None
+    assert esc.events[-1] == "registration_mismatch"
+    assert "do not say that this ID is already registered" in r.say
+
+
 async def test_new_patient_for_someone_else_asks_patient_details():
     fsm, _, _ = build()
     ctx = await _new_patient_details(fsm, for_self=False)

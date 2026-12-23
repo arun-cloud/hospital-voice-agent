@@ -9,7 +9,7 @@ import pytest
 
 import his_client
 from config import LIMITS, HISConfig
-from his_client import HISClient, HISUnavailableError, SlotUnavailableError
+from his_client import DuplicatePatientError, HISClient, HISUnavailableError, SlotUnavailableError
 from fakes import make_valid_id
 
 pytestmark = pytest.mark.asyncio
@@ -111,6 +111,17 @@ async def test_hold_conflict_raises_slot_unavailable():
     async with client_with(handler) as his:
         with pytest.raises(SlotUnavailableError):
             await his.hold_slot(SLOT, PATIENT)
+
+
+async def test_create_patient_conflict_is_not_an_outage():
+    path = ("POST", "/api/v1/patients/register")
+    handler, _ = record({path: (201, {"patient_id": "REG-7", "mrn": None})})
+    async with client_with(handler) as his:
+        assert (await his.create_patient({}))["patient_id"] == "REG-7"
+    handler, _ = record({path: (409, {"code": "DUPLICATE_PATIENT"})})
+    async with client_with(handler) as his:
+        with pytest.raises(DuplicatePatientError):
+            await his.create_patient({})
 
 
 async def test_lookup_not_found_vs_endpoint_missing():
