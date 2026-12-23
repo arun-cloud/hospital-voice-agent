@@ -511,30 +511,36 @@ class TTSVoiceConfig:
     speed: float | str = 1.0
 
 
+def english_arabic_voices(provider: str) -> dict[Language, TTSVoiceConfig]:
+    """The English and Arabic voices of one provider: "cartesia" or "fishaudio"."""
+    if provider == "cartesia":
+        model = "cartesia/sonic-3.6"
+        english = _optional_env("CARTESIA_VOICE_ID_EN", "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc")
+        arabic = _optional_env("CARTESIA_VOICE_ID_AR_SA", "64a941ac-07ac-462c-a81c-008e353dd83e")
+    elif provider == "fishaudio":
+        model = "fishaudio/drama-3"
+        english = _optional_env("FISHAUDIO_VOICE_ID_EN", "933563129e564b19a115bedd57b7406a")
+        arabic = _optional_env("FISHAUDIO_VOICE_ID_AR_SA", "5814f46c02f5486d9c72b31bd82217ba")
+    else:
+        raise ValueError(f"TTS_PROVIDER must be 'cartesia' or 'fishaudio', not {provider!r}")
+    return {
+        Language.ENGLISH: TTSVoiceConfig(model=model, voice_id=english, language="en"),
+        Language.ARABIC: TTSVoiceConfig(model=model, voice_id=arabic, language="ar"),
+    }
+
+
 TTS_VOICES: dict[Language, TTSVoiceConfig] = {
-    # Shifted to Fish Audio S2.1 Pro 
-    Language.ENGLISH: TTSVoiceConfig(
-        model="fishaudio/drama-3",
-        voice_id=_optional_env("FISHAUDIO_VOICE_ID_EN", "933563129e564b19a115bedd57b7406a"),
-        language="en",
-        speed=1.0,
-    ),
-    Language.ARABIC: TTSVoiceConfig(
-        model="fishaudio/drama-3",
-        voice_id=_optional_env("FISHAUDIO_VOICE_ID_AR_SA", "5814f46c02f5486d9c72b31bd82217ba"),
-        language="ar",
-        speed=1.0,
-    ),
+    **english_arabic_voices(_optional_env("TTS_PROVIDER", "cartesia").strip().lower()),
     # Malayalam and Tamil: Sarvam AI (needs SARVAM_API_KEY). Its newer bulbul:v4-flash has no
-    # Malayalam voice, so both use v3, where every voice speaks both languages.
+    # Malayalam voice, so both use v3, with the female voice Sarvam recommends for each language.
     Language.MALAYALAM: TTSVoiceConfig(
         model="sarvam/bulbul:v3",
-        voice_id=_optional_env("SARVAM_VOICE_ML", "priya"),
+        voice_id=_optional_env("SARVAM_VOICE_ML", "pooja"),
         language="ml-IN",
     ),
     Language.TAMIL: TTSVoiceConfig(
         model="sarvam/bulbul:v3",
-        voice_id=_optional_env("SARVAM_VOICE_TA", "priya"),
+        voice_id=_optional_env("SARVAM_VOICE_TA", "ishita"),
         language="ta-IN",
     ),
 }

@@ -4,8 +4,8 @@ agent.py
 LiveKit Agents entrypoint for the hospital appointment voice agent.
 
 Pipeline: Silero VAD + BVC noise cancellation -> Deepgram Nova-3 STT
-(ar-SA / en medical) -> OpenAI gpt-4o-mini (function tools) -> Fish Audio
-TTS (Arabic / English voices).
+(ar-SA / en medical) -> OpenAI gpt-4o-mini (function tools) -> Cartesia or
+Fish Audio TTS (Arabic / English voices, TTS_PROVIDER).
 
 Who decides what:
   - state_machine.HospitalFSM owns every transition. Each LLM tool below is a
@@ -32,7 +32,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, AsyncIterator, Literal, Mapping, Optional
+from typing import Any, AsyncIterable, AsyncIterator, Literal, Mapping, Optional
 
 from dotenv import load_dotenv
 
@@ -56,7 +56,7 @@ from livekit.agents import (
     llm,
     utils,
 )
-from livekit.plugins import deepgram, fishaudio, noise_cancellation, openai as lk_openai, sarvam, silero
+from livekit.plugins import cartesia, deepgram, fishaudio, noise_cancellation, openai as lk_openai, sarvam, silero
 
 from config import (
     BILINGUAL_GREETING,
@@ -81,6 +81,7 @@ from config import (
 import demo_feed
 from escalation import EscalationEngine
 from his_client import HISClient
+from phrases import split_arabic_english
 from state_machine import (
     CallContext,
     HospitalFSM,
@@ -169,6 +170,15 @@ def _tool_call(answer: SpokenAnswer) -> llm.ChatChunk:
 # Agent: one tool per FSM action
 # --------------------------------------------------------------------------- #
 
+def build_tts(voice: TTSVoiceConfig) -> cartesia.TTS | fishaudio.TTS:
+    """The voice the session starts with (TTS_PROVIDER)."""
+    provider, model = voice.model.split("/", 1)
+    if provider == "cartesia":
+        return cartesia.TTS(model=model, voice=voice.voice_id, language=voice.language)
+    return fishaudio.TTS(
+        model=model, voice_id=voice.voice_id, speed=float(voice.speed), latency_mode="balanced")
+
+
 class HospitalAgent(Agent):
     def __init__(self, call: HospitalCallSession):
         self.call = call
@@ -235,12 +245,30 @@ class HospitalAgent(Agent):
         else:
             if isinstance(session.stt, deepgram.STT):
                 session.stt.update_options(model=ears.model, language=ears.language, keyterm=ears.keyterms)
-            if isinstance(session.tts, fishaudio.TTS):
+            if isinstance(session.tts, cartesia.TTS):
+                session.tts.update_options(voice=voice.voice_id, language=voice.language)
+            elif isinstance(session.tts, fishaudio.TTS):
                 session.tts.update_options(voice_id=voice.voice_id)
         logger.info("Session %s: language locked to %s", self.call.ctx.session_id, language.value)
 
+    async def tts_node(self, text: AsyncIterable[str], model_settings: ModelSettings) -> AsyncIterable[rtc.AudioFrame]:
+        """Cartesia speaks one language per request, but before the caller's language is known a line
+        can hold Arabic and English (the greeting, the 997 advice): speak each part in its own voice."""
+        tts = self.session.tts
+        if self.call.ctx.language is not None or not isinstance(tts, cartesia.TTS):
+            async for frame in Agent.default.tts_node(self, text, model_settings):
+                yield frame
+            return
+        line = "".join([chunk async for chunk in text])
+        for language, part in split_arabic_english(line):
+            voice = TTS_VOICES[language]
+            tts.update_options(voice=voice.voice_id, language=voice.language)
+            async with tts.synthesize(part) as stream:
+                async for audio in stream:
+                    yield audio.frame
+
     def _use_sarvam(self, ears: STTLanguageConfig, voice: TTSVoiceConfig) -> None:
-        """Listen and speak with Sarvam AI instead of Deepgram and Fish Audio from now on."""
+        """Listen and speak with Sarvam AI instead of Deepgram and the session's voice from now on."""
         try:
             stt = sarvam.STT(model=ears.model.split("/", 1)[1], language=ears.language, keyterms=ears.keyterms)
             tts = sarvam.TTS(
@@ -635,13 +663,7 @@ async def entrypoint(job_ctx: JobContext) -> None:
             call.ctx.session_id, ev.recoverable, type(ev.error).__name__, " <- ".join(chain) or "none",
         )
 
-    english_voice = TTS_VOICES[Language.ENGLISH]
-    tts_engine = fishaudio.TTS(
-        model=english_voice.model.split("/", 1)[1],
-        voice_id=english_voice.voice_id,
-        speed=float(english_voice.speed),
-        latency_mode="balanced",
-    )
+    tts_engine = build_tts(TTS_VOICES[Language.ENGLISH])
     vad_engine = silero.VAD.load(
         min_speech_duration=VAD_SETTINGS.min_speech_duration,
         min_silence_duration=VAD_SETTINGS.min_silence_duration,

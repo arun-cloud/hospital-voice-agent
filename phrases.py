@@ -631,3 +631,19 @@ PHRASES: dict[str, dict[Language, str]] = {
 def phrase(key: str, language: Optional[Language], **values: Any) -> str:
     """One line in the caller's language (English until a language is chosen)."""
     return PHRASES[key][language or Language.ENGLISH].format(**values)
+
+
+def split_arabic_english(text: str) -> list[tuple[Language, str]]:
+    """The Arabic and English parts of a line, in order. Numbers and signs stay with the words before them."""
+    parts: list[tuple[Language, list[str]]] = []
+    for word in text.split():
+        if any("\u0600" <= c <= "\u06ff" for c in word if c.isalpha()):
+            language = _AR
+        elif any(c.isalpha() for c in word) or not parts:
+            language = _EN
+        else:
+            language = parts[-1][0]
+        if not parts or parts[-1][0] != language:
+            parts.append((language, []))
+        parts[-1][1].append(word)
+    return [(language, " ".join(words)) for language, words in parts]

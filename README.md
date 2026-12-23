@@ -6,7 +6,7 @@ English, Arabic, Malayalam and Tamil.
 ## Architecture
 ```
 Caller audio -> Silero VAD + BVC -> Deepgram Nova-3 (ar-SA / en medical) -> gpt-4o-mini (function tools)
-             -> Fish Audio TTS (Arabic / English voice) 
+             -> Cartesia or Fish Audio TTS (Arabic / English voice, TTS_PROVIDER in .env)
              (Malayalam / Tamil: Sarvam AI for both speech-to-text and voice, once the language is known)
                                    |
                      agent.py: each tool = one FSM action; tools and instructions follow the state

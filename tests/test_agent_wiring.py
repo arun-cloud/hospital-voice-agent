@@ -133,22 +133,81 @@ async def test_greeting_keyterms_stay_under_the_deepgram_limit():
 class _Session:
     """The parts of a live session that a language switch touches."""
 
-    def __init__(self):
-        from livekit.plugins import deepgram, fishaudio
+    def __init__(self, tts=None):
+        from livekit.plugins import cartesia, deepgram
         self.stt = deepgram.STT(api_key="x")
-        self.tts = fishaudio.TTS(api_key="x", voice_id="start")
+        self.tts = tts or cartesia.TTS(api_key="x", voice="start")
 
 
 @pytest.mark.parametrize("language,model,code", [("en", "nova-3-medical", "en"), ("ar", "nova-3", "ar-SA")])
-async def test_english_and_arabic_keep_deepgram_and_fish_audio(monkeypatch, language, model, code):
+async def test_english_and_arabic_keep_deepgram_and_cartesia(monkeypatch, language, model, code):
     from livekit.agents import utils
     session = _Session()
     monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
     agent = HospitalAgent(HospitalCallSession(FakeGateway()))
     await agent.select_language_and_intent(None, language=language, intent="book")
     assert (session.stt._opts.model, str(session.stt._opts.language)) == (model, code)
-    assert session.tts._opts.voice_id != "start"
+    assert session.tts._opts.voice != "start" and str(session.tts._opts.language) == language
     assert not utils.is_given(agent.stt) and not utils.is_given(agent.tts)
+
+
+@pytest.mark.parametrize("provider", ["cartesia", "fishaudio"])
+async def test_tts_provider_picks_the_english_and_arabic_voice(monkeypatch, provider):
+    import agent as agent_module
+    from config import Language, english_arabic_voices
+    monkeypatch.setenv("CARTESIA_API_KEY", "x")
+    monkeypatch.setenv("FISH_API_KEY", "x")
+    voices = english_arabic_voices(provider)
+    monkeypatch.setattr(agent_module, "TTS_VOICES", voices)
+    session = _Session(agent_module.build_tts(voices[Language.ENGLISH]))
+    monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    await agent.select_language_and_intent(None, language="ar", intent="book")
+    opts = session.tts._opts
+    assert type(session.tts).__module__.startswith(f"livekit.plugins.{provider}")
+    assert (opts.voice if provider == "cartesia" else opts.voice_id) == voices[Language.ARABIC].voice_id
+
+
+async def test_unknown_tts_provider_is_refused():
+    from config import english_arabic_voices
+    with pytest.raises(ValueError, match="TTS_PROVIDER"):
+        english_arabic_voices("fish")
+
+
+async def test_greeting_speaks_each_language_in_its_own_cartesia_voice(monkeypatch):
+    from types import SimpleNamespace
+
+    from livekit.agents import ModelSettings
+
+    from config import BILINGUAL_GREETING, TTS_VOICES, Language
+    session, spoken = _Session(), []
+
+    class Stream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def __aiter__(self):
+            yield SimpleNamespace(frame="frame")
+
+    def synthesize(text):
+        spoken.append((session.tts._opts.voice, str(session.tts._opts.language), text))
+        return Stream()
+
+    monkeypatch.setattr(session.tts, "synthesize", synthesize)
+    monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+
+    async def text():
+        yield BILINGUAL_GREETING.format(hospital_name="Al Jedaani", hospital_name_ar="مستشفيات الجدعاني")
+
+    frames = [frame async for frame in agent.tts_node(text(), ModelSettings())]
+    assert frames == ["frame", "frame"]
+    assert [(voice, language) for voice, language, _ in spoken] == [
+        (TTS_VOICES[Language.ARABIC].voice_id, "ar"), (TTS_VOICES[Language.ENGLISH].voice_id, "en")]
+    assert spoken[0][2].endswith("أخدمك؟") and spoken[1][2].startswith("Hi, thanks for calling Al Jedaani")
 
 
 @pytest.mark.parametrize("language,code", [("ml", "ml-IN"), ("ta", "ta-IN")])

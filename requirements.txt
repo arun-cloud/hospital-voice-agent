@@ -3,6 +3,7 @@ livekit-agents~=1.9.2
 livekit-plugins-deepgram~=1.9.2
 livekit-plugins-openai~=1.9.2
 livekit-plugins-silero~=1.9.2
+livekit-plugins-cartesia~=1.9.2
 livekit-plugins-fishaudio~=1.9.2
 livekit-plugins-sarvam~=1.9.2
 livekit-plugins-noise-cancellation~=0.3.3
