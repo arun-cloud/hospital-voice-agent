@@ -66,12 +66,15 @@ from his_client import (
     riyadh_now,
 )
 from identifiers import (
+    WORD_END,
+    WORD_START,
     extract_id_digits,
     extract_spoken_digits,
     mask_id,
     newest_number,
     normalize_digits,
     normalize_saudi_mobile,
+    normalize_script,
     parse_dob,
     to_ascii_digits,
     validate_saudi_id,
@@ -275,11 +278,13 @@ class SpokenAnswer:
 _YES_NO_STEPS: dict[CallState, tuple[str, str, frozenset[str]]] = {
     CallState.NEW_PATIENT_CONSENT: (SUBMIT_PDPL_CONSENT, "consented", frozenset()),
     CallState.SAFETY_CHECK: (SUBMIT_SAFETY_ANSWER, "severe", frozenset()),
-    CallState.CONFIRM_BOOKING: (CONFIRM_ACTION, "confirmed", frozenset({"book", "احجز", "احجزه"})),
-    CallState.CONFIRM_RESCHEDULE: (CONFIRM_ACTION, "confirmed", frozenset({"move", "change", "غيره"})),
-    CallState.CONFIRM_CANCEL: (CONFIRM_ACTION, "confirmed", frozenset({"cancel", "الغيه"})),
+    CallState.CONFIRM_BOOKING: (CONFIRM_ACTION, "confirmed", frozenset({"book", "احجز", "احجزه", "ബുക്ക്", "புக்"})),
+    CallState.CONFIRM_RESCHEDULE: (CONFIRM_ACTION, "confirmed", frozenset({"move", "change", "غيره", "മാറ്റൂ", "മാറ്റിക്കോളൂ", "மாற்றுங்கள்", "மாத்துங்க"})),
+    CallState.CONFIRM_CANCEL: (CONFIRM_ACTION, "confirmed", frozenset({
+        "cancel", "الغيه", "റദ്ദാക്കൂ", "റദ്ദാക്കിക്കോളൂ", "ക്യാൻസൽ", "ரத்து", "கேன்சல்"})),
     CallState.CAPTURE_CANCELLATION_REASON: (PROVIDE_CANCELLATION_REASON, "wants_reschedule_instead", frozenset()),
-    CallState.WHATSAPP_CONSENT: (SUBMIT_WHATSAPP_CONSENT, "agreed", frozenset({"send", "ارسل", "ارسله"})),
+    CallState.WHATSAPP_CONSENT: (SUBMIT_WHATSAPP_CONSENT, "agreed", frozenset({
+        "send", "ارسل", "ارسله", "അയക്കൂ", "അയച്ചോളൂ", "அனுப்புங்கள்", "அனுப்புங்க"})),
 }
 _MIN_NUMBER_PART = 3  # fewer digits than this may just be words ("one moment", "two of us")
 _LATIN_RE = re.compile(r"[A-Za-z]")
@@ -303,7 +308,7 @@ _INTENT_ALIASES: dict[str, CallIntent] = {
 def parse_language(value: Optional[str]) -> Optional[Language]:
     if not value:
         return None
-    key = value.strip().lower()
+    key = normalize_script(value).strip().lower()
     if key in LANGUAGE_ALIASES:
         return LANGUAGE_ALIASES[key]
     try:
@@ -332,13 +337,21 @@ def _group_digits(digits: str) -> str:
 # Read-back answers, checked in code so a "no" is never lost to the model.
 # A no-cue wins over a yes-cue ("no, that's not right"); "I'll repeat it" is a no.
 _NO_RE = re.compile(
-    r"\b(no|nope|not|wrong|incorrect|mistake|repeat|لا|غلط|خطأ|خطا|مو|مش|أعيد|اعيد)\b", re.IGNORECASE
+    WORD_START + r"(no|nope|not|wrong|incorrect|mistake|repeat|لا|غلط|خطأ|خطا|مو|مش|أعيد|اعيد|"
+    r"ഇല്ല|അല്ല|വേണ്ട|നോ|തെറ്റ്|തെറ്റാണ്|ശരിയല്ല|വീണ്ടും|ഒന്നുകൂടി|"
+    r"இல்லை|இல்ல|வேண்டாம்|நோ|தவறு|தப்பு|சரியில்லை|மறுபடியும்|மீண்டும்|திரும்ப)" + WORD_END, re.IGNORECASE
 )
 _YES_RE = re.compile(
-    r"\b(yes|yeah|yep|yup|correct|right|exactly|ok|okay|sure|نعم|ايوه|أيوه|ايوا|اي|صح|صحيح|تمام|بالضبط|اكيد|أكيد)\b",
+    WORD_START + r"(yes|yeah|yep|yup|correct|right|exactly|ok|okay|sure|"
+    r"نعم|ايوه|أيوه|ايوا|اي|صح|صحيح|تمام|بالضبط|اكيد|أكيد|"
+    r"അതെ|അതേ|ശരി|ശരിയാണ്|ഓക്കെ|ഓക്കേ|ഓകെ|യെസ്|ഉവ്വ്|ആ|"
+    r"ஆம்|ஆமாம்|ஆமா|சரி|சரிதான்|ஓகே|ஓக்கே|எஸ்|யெஸ்)" + WORD_END,
     re.IGNORECASE,
 )
-_REPEAT_RE = re.compile(r"\b(repeat|again|أعيد|اعيد|مرة ثانية|مرة ثانيه)\b", re.IGNORECASE)
+_REPEAT_RE = re.compile(
+    WORD_START + r"(repeat|again|أعيد|اعيد|مرة ثانية|مرة ثانيه|വീണ്ടും|ഒന്നുകൂടി|மறுபடியும்|மீண்டும்|திரும்ப)" + WORD_END,
+    re.IGNORECASE,
+)
 
 
 def spoken_yes_no(transcript: str) -> Optional[bool]:
@@ -346,6 +359,7 @@ def spoken_yes_no(transcript: str) -> Optional[bool]:
     yes, None if neither was heard."""
     if not transcript:
         return None
+    transcript = normalize_script(transcript)
     if _NO_RE.search(transcript):
         return False
     if _YES_RE.search(transcript):
@@ -364,6 +378,42 @@ def _parse_option(value: Any, options: tuple[dict[str, Any], ...], id_key: str) 
 _AR_DAYS = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
 _AR_MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
               "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+
+
+@dataclass(frozen=True)
+class _IndicWords:
+    """Words for dates and times in a language that says them in the order
+    'Monday, December 7, afternoon 2 o'clock 30 minutes'."""
+    days: tuple[str, ...]     # from Monday
+    months: tuple[str, ...]
+    periods: tuple[str, str, str, str]  # morning, noon to 4 PM, to 7 PM, night
+    on_the_hour: str
+    with_minutes: str
+    doctor: str
+    clinic: str
+    or_: str
+    and_: str
+
+
+_INDIC: dict[str, _IndicWords] = {
+    "ml": _IndicWords(
+        days=("തിങ്കളാഴ്ച", "ചൊവ്വാഴ്ച", "ബുധനാഴ്ച", "വ്യാഴാഴ്ച", "വെള്ളിയാഴ്ച", "ശനിയാഴ്ച", "ഞായറാഴ്ച"),
+        months=("ജനുവരി", "ഫെബ്രുവരി", "മാർച്ച്", "ഏപ്രിൽ", "മേയ്", "ജൂൺ",
+                "ജൂലൈ", "ഓഗസ്റ്റ്", "സെപ്റ്റംബർ", "ഒക്ടോബർ", "നവംബർ", "ഡിസംബർ"),
+        periods=("രാവിലെ", "ഉച്ചയ്ക്ക്", "വൈകിട്ട്", "രാത്രി"),
+        on_the_hour="{hour} മണിക്ക്", with_minutes="{hour} മണി {minute} മിനിറ്റിന്",
+        doctor="ഡോക്ടർ", clinic="ക്ലിനിക്ക്", or_=", അല്ലെങ്കിൽ ", and_="; പിന്നെ ",
+    ),
+    "ta": _IndicWords(
+        days=("திங்கட்கிழமை", "செவ்வாய்க்கிழமை", "புதன்கிழமை", "வியாழக்கிழமை", "வெள்ளிக்கிழமை", "சனிக்கிழமை",
+              "ஞாயிற்றுக்கிழமை"),
+        months=("ஜனவரி", "பிப்ரவரி", "மார்ச்", "ஏப்ரல்", "மே", "ஜூன்",
+                "ஜூலை", "ஆகஸ்ட்", "செப்டம்பர்", "அக்டோபர்", "நவம்பர்", "டிசம்பர்"),
+        periods=("காலை", "மதியம்", "மாலை", "இரவு"),
+        on_the_hour="{hour} மணிக்கு", with_minutes="{hour} மணி {minute} நிமிடத்துக்கு",
+        doctor="டாக்டர்", clinic="கிளினிக்", or_=", அல்லது ", and_="; மேலும் ",
+    ),
+}
 
 
 _DOCTOR_TITLES = frozenset({"dr", "doctor", "prof", "professor", "al", "el", "دكتور", "دكتورة", "الدكتور", "الدكتورة", "د"})
@@ -412,6 +462,8 @@ def _speak_day(value: datetime, language: Optional[str]) -> str:
     year = f" {value.year}" if value.year != riyadh_now().year else ""
     if (language or "en").startswith("ar"):
         return f"{_AR_DAYS[value.weekday()]} {value.day} {_AR_MONTHS[value.month - 1]}{year}"
+    if words := _INDIC.get(language or ""):
+        return f"{words.days[value.weekday()]}, {words.months[value.month - 1]} {value.day}{year and ',' + year},"
     return f"{value.strftime('%A')}, {value.day} {value.strftime('%B')}{year}"
 
 
@@ -421,6 +473,10 @@ def _speak_clock(value: datetime, language: Optional[str]) -> str:
     if (language or "en").startswith("ar"):
         period = "صباحاً" if value.hour < 12 else ("ظهراً" if value.hour == 12 else "مساءً")
         return f"الساعة {clock} {period}"
+    if words := _INDIC.get(language or ""):
+        period = words.periods[(value.hour >= 12) + (value.hour >= 16) + (value.hour >= 19)]
+        pattern = words.with_minutes if value.minute else words.on_the_hour
+        return f"{period} {pattern.format(hour=hour12, minute=value.minute)}"
     return f"at {clock} {'AM' if value.hour < 12 else 'PM'}"
 
 
@@ -436,20 +492,22 @@ def speak_slots(slots: Sequence[dict[str, Any]], language: Optional[str] = "en")
     """The offered times in one phrase, without repeating a doctor or a day:
     'Dr. Sami on Monday, 7 December at 11 AM, or at 12 PM'."""
     arabic = (language or "en").startswith("ar")
+    indic = _INDIC.get(language or "")
+    no_name = indic.doctor if indic else "الدكتور" if arabic else "the doctor"
     parts: list[str] = []
     last_doctor = last_day = None
     for slot in slots:
         value = parse_local(slot["start_time"])
-        doctor = speak_name(slot.get("doctor_name") or "") or ("الدكتور" if arabic else "the doctor")
+        doctor = speak_name(slot.get("doctor_name") or "") or no_name
         day, clock = _speak_day(value, language), _speak_clock(value, language)
         words = []
         if doctor != last_doctor:
-            words.append(doctor)
+            words.append(f"{doctor}," if indic else doctor)
         if doctor != last_doctor or day != last_day:
-            words.append(f"يوم {day}" if arabic else f"on {day}")
+            words.append(day if indic else f"يوم {day}" if arabic else f"on {day}")
         parts.append(" ".join([*words, clock]))
         last_doctor, last_day = doctor, day
-    return ("، أو " if arabic else ", or ").join(parts)
+    return (indic.or_ if indic else "، أو " if arabic else ", or ").join(parts)
 
 
 _EN_ONES = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -499,6 +557,8 @@ def speak_dob(iso_date: str, language: Optional[str] = "en") -> str:
         return iso_date
     if (language or "en").startswith("ar"):
         return f"{_AR_ORDINALS[value.day - 1]} من {_AR_MONTHS[value.month - 1]} عام {value.year}"
+    if words := _INDIC.get(language or ""):
+        return f"{value.year} {words.months[value.month - 1]} {value.day}"
     return f"the {_EN_ORDINALS[value.day - 1]} of {value.strftime('%B')}, {_en_year(value.year)}"
 
 
@@ -716,8 +776,8 @@ class HospitalFSM:
         lines = [f"CURRENT STEP: {ctx.state.value}", guidance]
         if ctx.state == CallState.GREETING and ctx.language is None:
             lines[1] = (
-                "The caller has not chosen a language yet. When they say Arabic or English, or "
-                "speak in one of them, call select_language_and_intent (add the intent if they said it)."
+                "The caller has not chosen a language yet. When they say Arabic, English, Malayalam or "
+                "Tamil, or speak in one of them, call select_language_and_intent (add the intent if they said it)."
             )
         elif ctx.state == CallState.COLLECT_IDENTIFIER:
             if ctx.declared_new_patient:
@@ -787,10 +847,11 @@ class HospitalFSM:
         return ", ".join(n for n in (appt.get("doctor_name"), appt.get("department_name")) if n) or "the clinic"
 
     @staticmethod
-    def _speak_who(appt: dict[str, Any]) -> str:
+    def _speak_who(ctx: CallContext, appt: dict[str, Any]) -> str:
         doctor = speak_name(appt.get("doctor_name") or "")
         clinic = speak_name(appt.get("department_name") or "", keep_short=True)
-        return ", ".join(n for n in (doctor, clinic) if n) or "the clinic"
+        words = _INDIC.get(_lang(ctx))
+        return ", ".join(n for n in (doctor, clinic) if n) or (words.clinic if words else "the clinic")
 
     @classmethod
     def _appointment_line(cls, ctx: CallContext, appt: dict[str, Any]) -> str:
@@ -897,19 +958,20 @@ class HospitalFSM:
                        new=speak_time(slot["start_time"], lang), doctor=speak_name(slot["doctor_name"]),
                        payment=self._payment_speech(ctx))
         if state == CallState.FETCH_UPCOMING_APPOINTMENTS and ctx.upcoming:
-            separator = "، و" if ctx.language == Language.ARABIC else "; and "
+            words = _INDIC.get(lang)
+            separator = words.and_ if words else "، و" if ctx.language == Language.ARABIC else "; and "
             return say("ask_which_appointment",
                        appointments=separator.join(
-                           f"{self._speak_who(a)}, {speak_time(a['start_time'], lang)}" for a in ctx.upcoming))
+                           f"{self._speak_who(ctx, a)}, {speak_time(a['start_time'], lang)}" for a in ctx.upcoming))
         if state in (CallState.GATHER_RESCHEDULE_PREFERENCE, CallState.CAPTURE_CANCELLATION_REASON):
             question = say("ask_new_time" if state == CallState.GATHER_RESCHEDULE_PREFERENCE else "ask_move_instead")
             if again or not ctx.target_appointment:
                 return question
-            found = say("appointment_found", who=self._speak_who(ctx.target_appointment),
+            found = say("appointment_found", who=self._speak_who(ctx, ctx.target_appointment),
                         when=speak_time(ctx.target_appointment["start_time"], lang))
             return f"{found} {question}"
         if state == CallState.CONFIRM_CANCEL and ctx.target_appointment:
-            return say("ask_cancel", who=self._speak_who(ctx.target_appointment),
+            return say("ask_cancel", who=self._speak_who(ctx, ctx.target_appointment),
                        when=speak_time(ctx.target_appointment["start_time"], lang))
         if state == CallState.WHATSAPP_CONSENT:
             return say("ask_whatsapp")
@@ -1009,7 +1071,7 @@ class HospitalFSM:
                 self._awaiting_mobile_yes_no(ctx) and spoken_yes_no(transcript) is not None
             ):
                 return await self._submit_new_patient_details(ctx, transcript=transcript)
-            if _REPEAT_RE.search(transcript or ""):
+            if _REPEAT_RE.search(normalize_script(transcript)):
                 return self._result(ctx, "The caller will say the number again. Say 'go ahead' briefly and listen.",
                                     ask="go_ahead")
         return await self._nlu_failure(ctx, "The answer was unclear. Politely ask again, more simply.")
@@ -1031,7 +1093,8 @@ class HospitalFSM:
         if ctx.language is None:
             parsed_language = parse_language(language)
             if parsed_language is None:
-                return await self._nlu_failure(ctx, "Language not recognised. Ask: Arabic or English?")
+                return await self._nlu_failure(ctx, "Language not recognised. Ask in English: Arabic, English, "
+                                               "Malayalam or Tamil?")
             # The language is locked from here on.
             ctx = ctx.evolve(language=parsed_language, nlu_failures=0)
 

@@ -2,7 +2,8 @@ import pytest
 
 from config import LIMITS, CallIntent, CallState, Language, PaymentMode
 from escalation import EscalationEngine
-from state_machine import HospitalFSM, match_doctors, new_call_context
+from phrases import phrase
+from state_machine import HospitalFSM, match_doctors, new_call_context, speak_dob, speak_time, spoken_yes_no
 from fakes import NOW, FakeGateway, at, make_valid_id
 
 pytestmark = pytest.mark.asyncio
@@ -1222,3 +1223,74 @@ async def test_yes_or_no_needs_a_clear_answer_to_a_question_that_was_heard():
     assert ctx.state == CallState.CLOSING
     assert await _read(fsm, ctx, "No, thank you.") == ("confirm_action", {"confirmed": False}, True)
     assert await _read(fsm, ctx, "Yes") is None, "the LLM must hear what else they want"
+
+
+# --------------------------------------------------------------- Malayalam and Tamil
+
+INDIC = pytest.mark.parametrize("language", [Language.MALAYALAM, Language.TAMIL])
+
+
+@pytest.mark.parametrize("key,language", [
+    ("1", Language.ARABIC), ("2", Language.ENGLISH), ("3", Language.MALAYALAM), ("4", Language.TAMIL)])
+async def test_language_keys(key, language):
+    fsm, _, _ = build()
+    r = await fsm.handle_dtmf(new_call_context("s1"), key)
+    assert r.ctx.language == language and r.speech == phrase("ask_intent", language)
+
+
+@pytest.mark.parametrize("said,language", [
+    ("Malayalam", Language.MALAYALAM), ("ml", Language.MALAYALAM), ("മലയാളം", Language.MALAYALAM),
+    ("Tamil", Language.TAMIL), ("ta", Language.TAMIL), ("தமிழ்", Language.TAMIL)])
+async def test_language_names(said, language):
+    fsm, _, _ = build()
+    r = await fsm.handle_turn(new_call_context("s1"), "select_language_and_intent", language=said, intent="book")
+    assert r.ctx.language == language and r.ctx.state == CallState.CHECK_PATIENT_STATUS
+
+
+@INDIC
+async def test_whole_booking_is_spoken_in_the_callers_language(language):
+    fsm, _, _ = build()
+    r = await _turns(fsm, language.value, *BOOK_EXISTING)
+    assert r.ctx.state == CallState.CONFIRM_BOOKING
+    # Every detail is in the read-back, with the names as the hospital system has them.
+    assert "Dr. Sami" in r.speech and "Cardiology" in r.speech and r.speech.endswith("?")
+    assert phrase("pay_self", language) in r.speech or phrase("pay_insurance", language) in r.speech
+    yes = {Language.MALAYALAM: "അതെ, ബുക്ക് ചെയ്തോളൂ", Language.TAMIL: "ஆமாம், புக் பண்ணுங்க"}[language]
+    answer = fsm.read_answer(r.ctx, [yes], question_heard=True)
+    assert (answer.action, answer.args) == ("confirm_action", {"confirmed": True})
+    r = await fsm.handle_turn(r.ctx, answer.action, **answer.args)
+    assert r.speech.startswith(phrase("booked", language))
+
+
+@pytest.mark.parametrize("language,time,half_past,dob", [
+    ("ml", "തിങ്കളാഴ്ച, ഡിസംബർ 7, 2099, രാവിലെ 11 മണിക്ക്", "ഉച്ചയ്ക്ക് 2 മണി 30 മിനിറ്റിന്", "1984 ജനുവരി 1"),
+    ("ta", "திங்கட்கிழமை, டிசம்பர் 7, 2099, காலை 11 மணிக்கு", "மதியம் 2 மணி 30 நிமிடத்துக்கு", "1984 ஜனவரி 1"),
+])
+async def test_dates_and_times_in_malayalam_and_tamil(language, time, half_past, dob):
+    assert speak_time("2099-12-07T11:00", language) == time
+    assert speak_time("2099-12-07T14:30", language).endswith(half_past)
+    assert speak_dob("1984-01-01", language) == dob
+
+
+@pytest.mark.parametrize("language,text", [
+    (Language.MALAYALAM, "എനിക്ക് നെഞ്ചുവേദനയുണ്ട്"), (Language.MALAYALAM, "ശ്വാസം മുട്ടുന്നു"),
+    (Language.TAMIL, "எனக்கு நெஞ்சு வலிக்குது"), (Language.TAMIL, "மூச்சுத் திணறல் இருக்கு"), (None, "நெஞ்சுவலி")])
+async def test_emergency_words_in_malayalam_and_tamil(language, text):
+    fsm, _, _ = build()
+    r = await fsm.check_transcript(new_call_context("s1").evolve(language=language), text)
+    assert r.ctx.state == CallState.EMERGENCY_ESCALATION and "9 9 7" in r.speech
+
+
+@INDIC
+async def test_ordinary_answers_are_not_emergencies(language):
+    fsm, _, _ = build()
+    ctx = new_call_context("s1").evolve(language=language)
+    for text in ("എനിക്ക് പനിയുണ്ട്, ഡോക്ടറെ കാണണം", "ഇല്ല", "எனக்கு காய்ச்சல், டாக்டரைப் பார்க்கணும்", "இல்லை"):
+        assert await fsm.check_transcript(ctx, text) is None
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("അതെ ശരിയാണ്", True), ("ശരിയല്ല", False), ("ഇല്ല, തെറ്റാണ്", False), ("ஆமாம் சரி", True),
+    ("சரியில்லை", False), ("மறுபடியும் சொல்றேன்", False), ("1234", None)])
+async def test_read_back_answers_in_malayalam_and_tamil(text, expected):
+    assert spoken_yes_no(text) is expected

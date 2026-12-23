@@ -4,8 +4,9 @@ identifiers.py
 Pure helpers for Saudi identifiers and PII masking. No I/O, so they can be
 used by the FSM, the HIS client and tests alike.
 
-  - normalize_digits: Arabic-Indic / Persian digits -> ASCII, strip spaces,
-    hyphens and other separators.
+  - normalize_script: one spelling for Malayalam and Tamil text.
+  - normalize_digits: Arabic-Indic / Persian / Malayalam / Tamil digits -> ASCII,
+    strip spaces, hyphens and other separators.
   - extract_spoken_digits: all digits in a spoken answer (numerals or words).
   - newest_number: the number said over the last few turns.
   - extract_id_digits: the 10 ID digits from a spoken answer, ignoring words
@@ -19,14 +20,15 @@ used by the FSM, the HIS client and tests alike.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
 from typing import Optional, Sequence
 
 _DIGIT_MAP = str.maketrans(
-    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
-    "01234567890123456789",
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹൦൧൨൩൪൫൬൭൮൯௦௧௨௩௪௫௬௭௮௯",
+    "0123456789" * 4,
 )
 
 _LONG_DIGIT_RUN = re.compile(r"\d{4,}")
@@ -40,11 +42,32 @@ _DIGIT_WORDS: dict[str, str] = {
     "ثلاثة": "3", "ثلاث": "3", "تلاتة": "3", "أربعة": "4", "اربعة": "4", "أربع": "4", "اربع": "4",
     "خمسة": "5", "خمس": "5", "ستة": "6", "ست": "6", "سبعة": "7", "سبع": "7",
     "ثمانية": "8", "ثمان": "8", "تمانية": "8", "تسعة": "9", "تسع": "9",
+    # Malayalam, then English digits written in Malayalam letters
+    "പൂജ്യം": "0", "ഒന്ന്": "1", "ഒന്നു": "1", "രണ്ട്": "2", "രണ്ടു": "2", "മൂന്ന്": "3", "മൂന്നു": "3",
+    "നാല്": "4", "നാലു": "4", "അഞ്ച്": "5", "അഞ്ചു": "5", "ആറ്": "6", "ആറു": "6", "ഏഴ്": "7", "ഏഴു": "7",
+    "എട്ട്": "8", "എട്ടു": "8", "ഒമ്പത്": "9", "ഒൻപത്": "9", "ഒമ്പതു": "9", "ഒൻപതു": "9",
+    "സീറോ": "0", "വൺ": "1", "ടു": "2", "ത്രീ": "3", "ഫോർ": "4", "ഫൈവ്": "5", "സിക്സ്": "6", "സെവൻ": "7",
+    "എയ്റ്റ്": "8", "എയിറ്റ്": "8", "നയൻ": "9", "നൈൻ": "9",
+    # Tamil, then English digits written in Tamil letters
+    "பூஜ்ஜியம்": "0", "பூஜ்யம்": "0", "சைபர்": "0", "ஒன்று": "1", "ஒண்ணு": "1", "ஒன்னு": "1",
+    "இரண்டு": "2", "ரெண்டு": "2", "மூன்று": "3", "மூணு": "3", "நான்கு": "4", "நாலு": "4",
+    "ஐந்து": "5", "அஞ்சு": "5", "ஆறு": "6", "ஏழு": "7", "எட்டு": "8", "ஒன்பது": "9", "ஒம்பது": "9",
+    "ஜீரோ": "0", "ஒன்": "1", "டூ": "2", "த்ரீ": "3", "ஃபோர்": "4", "போர்": "4", "ஃபைவ்": "5", "பைவ்": "5",
+    "சிக்ஸ்": "6", "செவன்": "7", "எயிட்": "8", "நைன்": "9",
 }
+
+# Python's \w leaves out the vowel signs of Tamil and Malayalam, so \b finds a
+# word end in the middle of a word there. These cover the whole letter blocks.
+WORD_CHARS = r"\w\u0B80-\u0BFF\u0D00-\u0D7F"
+WORD_START, WORD_END = rf"(?<![{WORD_CHARS}])", rf"(?![{WORD_CHARS}])"
+
 _DIGIT_WORD_RE = re.compile(
-    r"\b(" + "|".join(sorted(map(re.escape, _DIGIT_WORDS), key=len, reverse=True)) + r")\b",
+    WORD_START + "(" + "|".join(sorted(map(re.escape, _DIGIT_WORDS), key=len, reverse=True)) + ")" + WORD_END,
     re.IGNORECASE,
 )
+
+_OLD_CHILLU = {"ണ": "ൺ", "ന": "ൻ", "ര": "ർ", "ല": "ൽ", "ള": "ൾ"}  # letter + virama + joiner -> one letter
+_OLD_CHILLU_RE = re.compile("([ണനരലള])\u0d4d\u200d")
 
 
 class IdType(str, Enum):
@@ -61,19 +84,26 @@ class IdValidation:
     error: Optional[str] = None  # "length" | "prefix" | "checksum"
 
 
+def normalize_script(text: str) -> str:
+    """One spelling for text that can be stored in several ways: Malayalam final
+    letters, two-part vowel signs, and invisible joiners."""
+    text = _OLD_CHILLU_RE.sub(lambda m: _OLD_CHILLU[m.group(1)], text or "")
+    return unicodedata.normalize("NFC", re.sub("[\u200b-\u200d\ufeff]", "", text))
+
+
 def normalize_digits(text: str) -> str:
-    """Convert Arabic-Indic digits to ASCII and keep digits only."""
+    """Convert Arabic-Indic, Malayalam and Tamil digits to ASCII and keep digits only."""
     return re.sub(r"\D", "", (text or "").translate(_DIGIT_MAP))
 
 
 def to_ascii_digits(text: str) -> str:
-    """Convert Arabic-Indic digits to ASCII, keeping everything else."""
+    """Convert Arabic-Indic, Malayalam and Tamil digits to ASCII, keeping everything else."""
     return (text or "").translate(_DIGIT_MAP)
 
 
 def spoken_digits_to_ascii(text: str) -> str:
-    """Arabic-Indic digits and digit words ("two", "خمسة") -> ASCII digits."""
-    return _DIGIT_WORD_RE.sub(lambda m: _DIGIT_WORDS[m.group(0).lower()], to_ascii_digits(text))
+    """Digits of any script and digit words ("two", "خمسة", "രണ്ട്") -> ASCII digits."""
+    return _DIGIT_WORD_RE.sub(lambda m: _DIGIT_WORDS[m.group(0).lower()], to_ascii_digits(normalize_script(text)))
 
 
 def extract_spoken_digits(text: str) -> str:

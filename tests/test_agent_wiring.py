@@ -122,3 +122,38 @@ async def test_whatsapp_question_exposes_only_its_own_tool():
     assert "submit_whatsapp_consent" in tool_names(agent) and "confirm_action" not in tool_names(agent)
     await agent.submit_whatsapp_consent(None, agreed=True)
     assert agent.call.ctx.state == CallState.CLOSING
+
+
+class _Session:
+    """The parts of a live session that a language switch touches."""
+
+    def __init__(self):
+        from livekit.plugins import deepgram, fishaudio
+        self.stt = deepgram.STT(api_key="x")
+        self.tts = fishaudio.TTS(api_key="x", voice_id="start")
+
+
+@pytest.mark.parametrize("language,stt,provider,voice_language", [
+    ("en", ("nova-3-medical", "en"), "fishaudio", None), ("ar", ("nova-3", "ar-SA"), "fishaudio", None),
+    ("ml", ("nova-3", "ml"), "cartesia", "ml"), ("ta", ("nova-3", "ta"), "cartesia", "ta")])
+async def test_language_switch_changes_ears_and_voice(monkeypatch, language, stt, provider, voice_language):
+    from livekit.agents import utils
+    monkeypatch.setenv("CARTESIA_API_KEY", "x")
+    session = _Session()
+    monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    await agent.select_language_and_intent(None, language=language, intent="book")
+    assert (session.stt._opts.model, str(session.stt._opts.language)) == stt
+    if provider == "cartesia":
+        assert agent.tts._opts.model == "sonic-3.6" and str(agent.tts._opts.language) == voice_language
+    else:
+        assert not utils.is_given(agent.tts) and session.tts._opts.voice_id != "start"
+
+
+async def test_missing_cartesia_key_does_not_break_the_call(monkeypatch, caplog):
+    monkeypatch.delenv("CARTESIA_API_KEY", raising=False)
+    session = _Session()
+    monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    await agent.select_language_and_intent(None, language="ml", intent="book")
+    assert agent.call.ctx.state == CallState.CHECK_PATIENT_STATUS and "CARTESIA_API_KEY is missing" in caplog.text

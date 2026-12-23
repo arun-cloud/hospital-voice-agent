@@ -55,7 +55,7 @@ from livekit.agents import (
     llm,
     utils,
 )
-from livekit.plugins import deepgram, fishaudio, noise_cancellation, openai as lk_openai, silero
+from livekit.plugins import cartesia, deepgram, fishaudio, noise_cancellation, openai as lk_openai, silero
 
 from config import (
     BILINGUAL_GREETING,
@@ -68,11 +68,14 @@ from config import (
     SLOT_SEARCH_FILLER,
     STT_KEYTERMS_AR,
     STT_KEYTERMS_EN,
+    STT_KEYTERMS_LANGUAGES,
+    STT_LANGUAGES,
     SYSTEM_PROMPTS,
     TTS_VOICES,
     VAD_SETTINGS,
     CallState,
     Language,
+    TTSVoiceConfig,
 )
 from escalation import EscalationEngine
 from his_client import HISClient
@@ -219,14 +222,24 @@ class HospitalAgent(Agent):
             return
         stt = session.stt
         if isinstance(stt, deepgram.STT):
-            if language == Language.ARABIC:
-                stt.update_options(model="nova-3", language="ar-SA", keyterm=STT_KEYTERMS_AR)
-            else:
-                stt.update_options(model="nova-3-medical", language="en", keyterm=STT_KEYTERMS_EN)
+            cfg = STT_LANGUAGES[language]
+            stt.update_options(model=cfg.model, language=cfg.language, keyterm=cfg.keyterms)
+        voice = TTS_VOICES[language]
         tts = session.tts
-        if isinstance(tts, fishaudio.TTS):
-            tts.update_options(voice_id=TTS_VOICES[language].voice_id)
+        if voice.model.startswith("cartesia/"):
+            self._use_cartesia(voice)
+        elif isinstance(tts, fishaudio.TTS):
+            tts.update_options(voice_id=voice.voice_id)
         logger.info("Session %s: language locked to %s", self.call.ctx.session_id, language.value)
+
+    def _use_cartesia(self, voice: TTSVoiceConfig) -> None:
+        """Speak with Cartesia instead of the session's Fish Audio from now on."""
+        try:
+            self.update_options(tts=cartesia.TTS(
+                model=voice.model.split("/", 1)[1], voice=voice.voice_id, language=voice.language))
+        except ValueError:  # no API key: the call goes on with the voice it has
+            logger.error("Session %s: CARTESIA_API_KEY is missing, so the %s voice cannot be used",
+                         self.call.ctx.session_id, voice.language)
 
     def _on_terminal(self, ctx: CallContext) -> None:
         logger.info("Session %s: terminal state %s", ctx.session_id, ctx.state.value)
@@ -324,7 +337,8 @@ class HospitalAgent(Agent):
         """Record the caller's language and, if they said it, what they want.
 
         Args:
-            language: "ar" for Arabic or "en" for English (the language the caller chose or is speaking).
+            language: "ar" for Arabic, "en" for English, "ml" for Malayalam or "ta" for Tamil (the
+                language the caller chose or is speaking).
             intent: "book", "reschedule" or "cancel" if the caller said what they want; otherwise omit.
             new_patient: true only if the caller already said this is their first visit; otherwise omit.
         """
@@ -593,7 +607,8 @@ async def entrypoint(job_ctx: JobContext) -> None:
     stt_engine = deepgram.STT(
         model="nova-3-medical" if GREETING_STT_LANGUAGE == "en" else "nova-3",
         language=GREETING_STT_LANGUAGE,
-        keyterm=STT_KEYTERMS_EN if GREETING_STT_LANGUAGE == "en" else STT_KEYTERMS_EN + STT_KEYTERMS_AR,
+        keyterm=STT_KEYTERMS_EN if GREETING_STT_LANGUAGE == "en" else [
+            *STT_KEYTERMS_LANGUAGES, *STT_KEYTERMS_EN, *STT_KEYTERMS_AR],
         interim_results=True,
     )
     llm_engine = lk_openai.LLM(model=LLM_SETTINGS.model, temperature=LLM_SETTINGS.temperature)
