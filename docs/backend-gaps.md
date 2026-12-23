@@ -18,6 +18,7 @@ When an endpoint is missing the agent never guesses: it hands the caller to rece
 | `commit_booking` | `POST /api/v1/appointments/confirm` | **Added** (local branch) + `va_ConfirmBooking` SP to review and deploy. |
 | `reschedule_appointment` | `POST /api/v1/appointments/reschedule` | **Added.** Atomic swap (`va_RescheduleBooking`). A same-day move also needs the updated `va_CreateAppointment` (local branch; SP to deploy). |
 | `cancel_appointment` | `POST /api/v1/appointments/cancel` | Exists. |
+| `send_whatsapp_notification` | `POST /api/v1/notifications/appointment` | **Development only** (mock sender, in-memory). Staging answers `sent: false`. Needs a table, the Meta sender and its webhook. |
 | `send_sms_notification` | SMS provider (`NOTIFICATION_*` env) | Agent-side. Needs provider credentials. |
 
 ## Proposed contracts for the missing endpoints

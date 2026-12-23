@@ -423,6 +423,15 @@ class HospitalAgent(Agent):
         )
 
     @function_tool()
+    async def submit_whatsapp_consent(self, run_ctx: RunContext, agreed: bool) -> str:
+        """Record whether the caller allows the confirmation and reminder by WhatsApp.
+
+        Args:
+            agreed: True only if the caller clearly said yes; False for no.
+        """
+        return await self.act("submit_whatsapp_consent", agreed=agreed)
+
+    @function_tool()
     async def trigger_emergency_escalation(self, run_ctx: RunContext) -> str:
         """Call immediately if the caller describes an acute emergency (chest pain,
         trouble breathing, severe bleeding, unconsciousness, stroke)."""

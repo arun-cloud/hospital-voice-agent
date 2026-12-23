@@ -37,6 +37,7 @@ from config import (
     LIMITS,
     STATE_GUIDANCE,
     TERMINAL_STATES,
+    WHATSAPP_ENABLED,
     CallIntent,
     CallState,
     EscalationReason,
@@ -72,6 +73,7 @@ CONFIRM_ACTION = "confirm_action"
 SELECT_UPCOMING_APPOINTMENT = "select_upcoming_appointment"
 SUBMIT_RESCHEDULE_PREFERENCE = "submit_reschedule_preference"
 PROVIDE_CANCELLATION_REASON = "provide_cancellation_reason"
+SUBMIT_WHATSAPP_CONSENT = "submit_whatsapp_consent"
 TRIGGER_EMERGENCY_ESCALATION = "trigger_emergency_escalation"
 REQUEST_HUMAN_RECEPTION = "request_human_reception"
 REPORT_UNCLEAR_INPUT = "report_unclear_input"
@@ -97,6 +99,7 @@ STATE_ACTIONS: dict[CallState, frozenset[str]] = {
     CallState.CONFIRM_RESCHEDULE: frozenset({CONFIRM_ACTION}),
     CallState.CAPTURE_CANCELLATION_REASON: frozenset({PROVIDE_CANCELLATION_REASON}),
     CallState.CONFIRM_CANCEL: frozenset({CONFIRM_ACTION}),
+    CallState.WHATSAPP_CONSENT: frozenset({SUBMIT_WHATSAPP_CONSENT}),
     CallState.CLOSING: frozenset({SELECT_LANGUAGE_AND_INTENT, CONFIRM_ACTION}),
 }
 
@@ -187,6 +190,10 @@ class CallContext:
     confirmed_appointment_id: Optional[str] = None
     booking_reference: Optional[str] = None
     last_outcome: Optional[str] = None
+
+    # WhatsApp
+    whatsapp_consent: Optional[bool] = None  # None = not asked yet; asked once per call
+    pending_message: Optional[dict[str, Any]] = None  # booking message waiting for the answer
 
     # Guards
     nlu_failures: int = 0
@@ -431,10 +438,12 @@ class HospitalFSM:
         escalation_engine: EscalationEngine,
         *,
         now_fn: Callable[[], datetime] = riyadh_now,
+        whatsapp_enabled: bool = WHATSAPP_ENABLED,
     ):
         self._gw = gateway
         self._escalation = escalation_engine
         self._now = now_fn
+        self._whatsapp_enabled = whatsapp_enabled
         self._handlers: dict[str, Handler] = {
             SELECT_LANGUAGE_AND_INTENT: self._select_language_and_intent,
             SUBMIT_IDENTIFIER: self._submit_identifier,
@@ -453,6 +462,7 @@ class HospitalFSM:
             SELECT_UPCOMING_APPOINTMENT: self._select_upcoming_appointment,
             SUBMIT_RESCHEDULE_PREFERENCE: self._submit_reschedule_preference,
             PROVIDE_CANCELLATION_REASON: self._provide_cancellation_reason,
+            SUBMIT_WHATSAPP_CONSENT: self._submit_whatsapp_consent,
             TRIGGER_EMERGENCY_ESCALATION: self._trigger_emergency,
             REQUEST_HUMAN_RECEPTION: self._request_human,
             REPORT_UNCLEAR_INPUT: self._report_unclear,
@@ -631,9 +641,11 @@ class HospitalFSM:
         return f"{who}, {speak_time(appt['start_time'], _lang(ctx))}"
 
     @staticmethod
-    def _sms_note(sent: bool) -> str:
-        """The caller must only hear about an SMS that really went out."""
-        return "An SMS was sent; mention it." if sent else "No SMS was sent; do not say that one was or will be."
+    def _sent_note(sent_by: Optional[str]) -> str:
+        """The caller must only hear about a message that really went out."""
+        if sent_by:
+            return f"{sent_by} was sent; mention it."
+        return "No SMS was sent and no WhatsApp message; do not say that one was or will be."
 
     @staticmethod
     def _payment_line(ctx: CallContext) -> str:
@@ -809,7 +821,7 @@ class HospitalFSM:
             asked_doctor_ids=(), preferred_date=None,
             time_of_day=None, offered_slots=(), rejected_slot_ids=frozenset(), selected_slot=None,
             hold_id=None, upcoming=(), target_appointment=None, cancellation_reason=None,
-            confirmed_appointment_id=None, booking_reference=None, self_pay_notice=False,
+            confirmed_appointment_id=None, booking_reference=None, pending_message=None, self_pay_notice=False,
             payment_mode=PaymentMode.INSURANCE if ctx.coverage_inforce else PaymentMode.CASH,
         )
 
@@ -1519,12 +1531,10 @@ class HospitalFSM:
             hold_id=None,
         )
         logger.info("Session %s: booking committed (%s)", ctx.session_id, booking["appointment_id"])
-        sms_sent = await self._gw.send_sms_notification(ctx.mobile_on_file or "", "booking_confirmed", {
-            "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", ""), _lang(ctx)),
-            "reference": booking.get("reference"), "language": (ctx.language or Language.ENGLISH).value,
-        })
-        ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="booked")
-        return self._result(ctx, f"The appointment is booked. Tell the caller. {self._sms_note(sms_sent)}")
+        return await self._after_commit(
+            ctx.evolve(last_outcome="booked"), "The appointment is booked. Tell the caller.",
+            self._message("booking_confirmed", booking["appointment_id"], slot, booking.get("reference")),
+        )
 
     # ------------------------------------------------------------------- #
     # Reschedule / cancel
@@ -1614,12 +1624,10 @@ class HospitalFSM:
             hold_id=None,
         )
         logger.info("Session %s: reschedule committed (old %s -> new %s)", ctx.session_id, old_id, result["appointment_id"])
-        sms_sent = await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_rescheduled", {
-            "doctor": slot.get("doctor_name"), "when": speak_time(slot.get("start_time", ""), _lang(ctx)),
-            "reference": result.get("reference"), "language": (ctx.language or Language.ENGLISH).value,
-        })
-        ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="rescheduled")
-        return self._result(ctx, f"The appointment has been moved. Tell the caller. {self._sms_note(sms_sent)}")
+        return await self._after_commit(
+            ctx.evolve(last_outcome="rescheduled"), "The appointment has been moved. Tell the caller.",
+            self._message("appointment_rescheduled", result["appointment_id"], slot, result.get("reference")),
+        )
 
     async def _provide_cancellation_reason(
         self, ctx: CallContext, wants_reschedule_instead: bool = False, reason: Optional[str] = None, **_: Any
@@ -1647,8 +1655,48 @@ class HospitalFSM:
             )
         ctx = ctx.evolve(state=CallState.CANCEL_COMMITTED)
         logger.info("Session %s: cancellation committed (%s)", ctx.session_id, appt.get("appointment_id"))
-        sms_sent = await self._gw.send_sms_notification(ctx.mobile_on_file or "", "appointment_cancelled", {
-            "when": speak_time(appt.get("start_time", ""), _lang(ctx)), "language": (ctx.language or Language.ENGLISH).value,
-        })
-        ctx = ctx.evolve(state=CallState.CLOSING, last_outcome="cancelled")
-        return self._result(ctx, f"The appointment is cancelled. Tell the caller. {self._sms_note(sms_sent)}")
+        # No question here: a cancellation goes to WhatsApp only if the patient agreed before.
+        return await self._send_and_close(
+            ctx.evolve(last_outcome="cancelled"), "The appointment is cancelled. Tell the caller.",
+            self._message("appointment_cancelled", appt.get("appointment_id"), appt, None),
+        )
+
+    # ------------------------------------------------------------------- #
+    # Booking messages (WhatsApp, else SMS)
+    # ------------------------------------------------------------------- #
+
+    @staticmethod
+    def _message(event: str, appointment_id: Any, slot: dict[str, Any], reference: Optional[str]) -> dict[str, Any]:
+        return {
+            "event": event, "appointment_id": appointment_id, "reference": reference,
+            "doctor_name": slot.get("doctor_name"), "start_time": slot.get("start_time"),
+        }
+
+    async def _after_commit(self, ctx: CallContext, note: str, message: dict[str, Any]) -> TurnResult:
+        """After a booking or a move: ask once per call for permission to use WhatsApp."""
+        if self._whatsapp_enabled and ctx.mobile_on_file and ctx.whatsapp_consent is None:
+            return self._result(ctx.evolve(state=CallState.WHATSAPP_CONSENT, pending_message=message), note)
+        return await self._send_and_close(ctx, note, message)
+
+    async def _submit_whatsapp_consent(self, ctx: CallContext, agreed: Optional[bool] = None, **_: Any) -> TurnResult:
+        if agreed is None:
+            return await self._nlu_failure(ctx, "Answer not understood. Ask again: may we send it by WhatsApp, yes or no?")
+        logger.info("Session %s: WhatsApp consent=%s", ctx.session_id, bool(agreed))
+        message = ctx.pending_message or {}
+        ctx = ctx.evolve(whatsapp_consent=bool(agreed), pending_message=None, nlu_failures=0)
+        return await self._send_and_close(ctx, "", message)
+
+    async def _send_and_close(self, ctx: CallContext, note: str, message: dict[str, Any]) -> TurnResult:
+        language = (ctx.language or Language.ENGLISH).value
+        sent_by = None
+        # Also called after a "no", so that the gateway stores it and sends no reminder.
+        if self._whatsapp_enabled and ctx.mobile_on_file and await self._gw.send_whatsapp_notification(
+            message["event"], message, ctx.patient_profile, consent=ctx.whatsapp_consent, language=language,
+        ):
+            sent_by = "A WhatsApp message"
+        elif await self._gw.send_sms_notification(ctx.mobile_on_file or "", message["event"], {
+            "doctor": message.get("doctor_name"), "when": speak_time(message.get("start_time") or "", _lang(ctx)),
+            "reference": message.get("reference"), "language": language,
+        }):
+            sent_by = "An SMS"
+        return self._result(ctx.evolve(state=CallState.CLOSING), f"{note} {self._sent_note(sent_by)}".strip())

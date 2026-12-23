@@ -63,6 +63,8 @@ class FakeGateway:
         self.released: list[str] = []
         self.cancelled: list[str] = []
         self.sms: list[str] = []
+        self.whatsapp_works = True
+        self.whatsapp: list[tuple[str, Any, Any]] = []
         self._next_id = 100
 
     # --- identity
@@ -143,3 +145,7 @@ class FakeGateway:
         if self.sms_works:
             self.sms.append(template)
         return self.sms_works
+
+    async def send_whatsapp_notification(self, event, appointment, patient, *, consent, language="en") -> bool:
+        self.whatsapp.append((event, appointment["appointment_id"], consent))
+        return self.whatsapp_works and consent is True

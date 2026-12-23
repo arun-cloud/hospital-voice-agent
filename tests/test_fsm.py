@@ -20,7 +20,7 @@ class RecordingEscalation(EscalationEngine):
         self.events.append(signal.reason.value)
 
 
-def build(**patient_overrides):
+def build(whatsapp=False, **patient_overrides):
     gw = FakeGateway()
     patient = {
         "patient_id": "P1", "mrn": "MRN1", "full_name": "Test Patient",
@@ -29,7 +29,7 @@ def build(**patient_overrides):
     patient.update(patient_overrides)
     gw.patients[NID] = patient
     esc = RecordingEscalation()
-    fsm = HospitalFSM(gw, esc, now_fn=lambda: NOW)
+    fsm = HospitalFSM(gw, esc, now_fn=lambda: NOW, whatsapp_enabled=whatsapp)
     return fsm, gw, esc
 
 
@@ -968,3 +968,76 @@ async def test_match_doctors_handles_spelling_titles_and_shared_names():
     assert ids("Ahmed") == ["1", "2"] and ids("Ahmed Nasser") == ["2"]
     assert ids("الدكتورة سارة") == ["4"]
     assert ids("Doctor") == [] and ids("Faisal") == [] and ids("Ahmed Faisal") == []
+
+
+# --------------------------------------------------------------- WhatsApp
+
+async def book_first_slot(fsm, ctx):
+    ctx = (await fsm.handle_turn(ctx, "select_clinical_need", specialty_id="10")).ctx
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    return await fsm.handle_turn(ctx, "confirm_action", confirmed=True)
+
+
+async def test_whatsapp_is_asked_after_the_booking_and_sent_on_yes():
+    fsm, gw, _ = build(whatsapp=True)
+    r = await book_first_slot(fsm, await verified(fsm))
+    assert r.ctx.state == CallState.WHATSAPP_CONSENT and r.ctx.last_outcome == "booked"
+    assert "The appointment is booked" in r.say and "was sent; mention it" not in r.say
+    assert gw.whatsapp == [] and gw.sms == []
+    r = await fsm.handle_turn(r.ctx, "submit_whatsapp_consent", agreed=True)
+    assert r.ctx.state == CallState.CLOSING and "A WhatsApp message was sent" in r.say
+    assert gw.whatsapp == [("booking_confirmed", "101", True)] and gw.sms == []
+
+
+async def test_whatsapp_no_is_recorded_and_falls_back_to_sms():
+    fsm, gw, _ = build(whatsapp=True)
+    r = await book_first_slot(fsm, await verified(fsm))
+    r = await fsm.handle_turn(r.ctx, "submit_whatsapp_consent", agreed=False)
+    assert r.ctx.state == CallState.CLOSING and "An SMS was sent" in r.say
+    assert gw.whatsapp == [("booking_confirmed", "101", False)] and gw.sms == ["booking_confirmed"]
+
+
+async def test_nothing_sent_is_never_announced():
+    fsm, gw, _ = build(whatsapp=True)
+    gw.whatsapp_works = gw.sms_works = False
+    r = await book_first_slot(fsm, await verified(fsm))
+    r = await fsm.handle_turn(r.ctx, "submit_whatsapp_consent", agreed=True)
+    assert r.ctx.state == CallState.CLOSING and "No SMS was sent and no WhatsApp message" in r.say
+
+
+async def test_whatsapp_is_asked_once_per_call():
+    fsm, gw, _ = build(whatsapp=True)
+    r = await book_first_slot(fsm, await verified(fsm))
+    r = await fsm.handle_turn(r.ctx, "submit_whatsapp_consent", agreed=True)
+    r = await fsm.handle_turn(r.ctx, "select_language_and_intent", language="en", intent="book")
+    r = await book_first_slot(fsm, r.ctx)
+    assert r.ctx.state == CallState.CLOSING and "A WhatsApp message was sent" in r.say
+    assert len(gw.whatsapp) == 2
+
+
+async def test_reschedule_also_asks_for_whatsapp():
+    fsm, gw, _ = build(whatsapp=True)
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent="reschedule")
+    ctx = (await fsm.handle_turn(ctx, "submit_reschedule_preference")).ctx
+    ctx = (await fsm.handle_turn(ctx, "select_slot", option=1)).ctx
+    r = await fsm.handle_turn(ctx, "confirm_action", confirmed=True)
+    assert r.ctx.state == CallState.WHATSAPP_CONSENT
+    r = await fsm.handle_turn(r.ctx, "submit_whatsapp_consent", agreed=True)
+    assert gw.whatsapp == [("appointment_rescheduled", "101", True)]
+
+
+async def test_cancel_does_not_ask_but_uses_an_earlier_yes():
+    fsm, gw, _ = build(whatsapp=True)
+    gw.upcoming = [_appointment(48)]
+    ctx = await verified(fsm, intent="cancel")
+    ctx = (await fsm.handle_turn(ctx, "provide_cancellation_reason", wants_reschedule_instead=False)).ctx
+    r = await fsm.handle_turn(ctx, "confirm_action", confirmed=True)
+    assert r.ctx.state == CallState.CLOSING
+    assert gw.whatsapp == [("appointment_cancelled", "55", None)]
+
+
+async def test_whatsapp_switched_off_never_asks():
+    fsm, gw, _ = build()
+    r = await book_first_slot(fsm, await verified(fsm))
+    assert r.ctx.state == CallState.CLOSING and gw.whatsapp == []

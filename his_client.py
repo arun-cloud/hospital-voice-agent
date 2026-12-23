@@ -36,6 +36,7 @@ Gateway mapping (HisGateway, /api/v1):
   commit_booking                 -> POST /appointments/confirm   (NEW)
   reschedule_appointment         -> POST /appointments/reschedule (NEW; client-side fallback)
   cancel_appointment             -> POST /appointments/cancel
+  send_whatsapp_notification     -> POST /notifications/appointment (mock sender, Development only)
 """
 
 from __future__ import annotations
@@ -802,6 +803,43 @@ class HISClient:
             })
         appointments.sort(key=lambda a: a["start_time"])
         return appointments
+
+    # ------------------------------------------------------------------- #
+    # WhatsApp (sent by the gateway)
+    # ------------------------------------------------------------------- #
+
+    async def send_whatsapp_notification(
+        self, event: str, appointment: dict[str, Any], patient: dict[str, Any], *,
+        consent: Optional[bool], language: str = "en",
+    ) -> bool:
+        """True only if the message was sent. `consent` is the caller's answer on this
+        call, or None if they were not asked. Best effort: a failure here must never
+        undo a committed booking."""
+        body = {
+            "event": event,
+            "appointment_id": int(appointment["appointment_id"]),
+            "patient_id": patient.get("patient_id") or patient.get("mrn") or "",
+            "patient_name": patient.get("full_name"),
+            "mobile": patient.get("mobile") or "",
+            "consent": consent,
+            "language": "ar" if language.startswith("ar") else "en",
+            "booking_reference": appointment.get("reference"),
+            "doctor_name": appointment.get("doctor_name"),
+            "start_time": appointment.get("start_time"),
+        }
+        try:
+            result = await asyncio.wait_for(
+                self._request("POST", "/api/v1/notifications/appointment", json_body=body),
+                timeout=LIMITS.whatsapp_timeout_seconds,
+            )
+        except (HISUnavailableError, asyncio.TimeoutError) as exc:
+            logger.warning("WhatsApp '%s' not sent: %s", event, type(exc).__name__)
+            return False
+        data = result.data if result.ok and isinstance(result.data, dict) else {}
+        if data.get("sent") is not True:
+            logger.info("WhatsApp '%s' not sent: %s", event, data.get("reason") or result.error_code)
+            return False
+        return True
 
     # ------------------------------------------------------------------- #
     # SMS

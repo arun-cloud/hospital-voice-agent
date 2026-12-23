@@ -292,3 +292,44 @@ async def test_slot_search_stops_at_the_time_budget(monkeypatch):
     async with client_with(handler) as his:
         with pytest.raises(HISUnavailableError):
             await his.get_available_slots("10", "CASH", preferred_date="2099-01-05")
+
+
+# --------------------------------------------------------------- WhatsApp
+
+WHATSAPP = ("POST", "/api/v1/notifications/appointment")
+APPOINTMENT = {"appointment_id": "901", "reference": "VA-1", "doctor_name": "Dr. Sami", "start_time": "2026-12-26T17:00"}
+PATIENT = {"patient_id": "P1", "full_name": "N", "mobile": "0551234567"}
+
+
+async def test_whatsapp_sends_the_booking_and_the_consent():
+    handler, seen = record({WHATSAPP: (200, {"sent": True, "reason": "SENT"})})
+    async with client_with(handler) as his:
+        assert await his.send_whatsapp_notification(
+            "booking_confirmed", APPOINTMENT, PATIENT, consent=True, language="ar-SA") is True
+    body = seen[0][2]
+    assert body["appointment_id"] == 901 and body["patient_id"] == "P1" and body["mobile"] == "0551234567"
+    assert body["consent"] is True and body["language"] == "ar" and body["start_time"] == "2026-12-26T17:00"
+
+
+@pytest.mark.parametrize("routes", [
+    {WHATSAPP: (200, {"sent": False, "reason": "NOT_CONFIGURED"})},
+    {WHATSAPP: (500, {})},
+    {},  # endpoint not deployed
+])
+async def test_whatsapp_failure_is_reported_as_not_sent(routes):
+    handler, _ = record(routes)
+    async with client_with(handler) as his:
+        assert await his.send_whatsapp_notification("booking_confirmed", APPOINTMENT, PATIENT, consent=True) is False
+
+
+async def test_whatsapp_does_not_keep_the_caller_waiting(monkeypatch):
+    monkeypatch.setattr(his_client, "LIMITS", replace(LIMITS, whatsapp_timeout_seconds=0.05))
+
+    async def slow(request):
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={"sent": True})
+
+    async with client_with(slow) as his:
+        started = time.monotonic()
+        assert await his.send_whatsapp_notification("booking_confirmed", APPOINTMENT, PATIENT, consent=True) is False
+        assert time.monotonic() - started < 2

@@ -80,6 +80,7 @@ class CallState(str, Enum):
     CAPTURE_CANCELLATION_REASON = "CAPTURE_CANCELLATION_REASON"
     CONFIRM_CANCEL = "CONFIRM_CANCEL"
     CANCEL_COMMITTED = "CANCEL_COMMITTED"
+    WHATSAPP_CONSENT = "WHATSAPP_CONSENT"
     CLOSING = "CLOSING"
     END_CALL = "END_CALL"
     HUMAN_RECEPTION_HANDOFF = "HUMAN_RECEPTION_HANDOFF"
@@ -290,6 +291,14 @@ STATE_GUIDANCE: dict["CallState", str] = {
         "Read back the appointment below and ask the caller to confirm the cancellation. Call "
         "confirm_action with their answer."
     ),
+    CallState.WHATSAPP_CONSENT: (
+        "Tell the caller the result in the note above, then ask ONE yes/no question: whether we may "
+        "send the confirmation and a reminder before the visit by WhatsApp to the mobile number on "
+        "the patient's file, e.g. 'Your appointment is booked. May I send the confirmation and a "
+        "reminder to your WhatsApp?' / 'تم حجز موعدك. تسمح لي أرسل لك التأكيد وتذكير بالموعد على "
+        "الواتساب؟'. Then call submit_whatsapp_consent with their answer. Never say that a message "
+        "was sent before the tool says so."
+    ),
     CallState.CLOSING: (
         "Ask whether there is anything else you can help with today. If they want another "
         "booking, reschedule or cancellation, call select_language_and_intent with the new intent. "
@@ -484,6 +493,12 @@ def load_notification_config() -> NotificationConfig:
     )
 
 
+# WhatsApp messages go through the HIS Gateway, which holds the provider login and
+# sends the reminders. Keep this off until the gateway can send them: while it is
+# off the caller is not asked about WhatsApp.
+WHATSAPP_ENABLED = _optional_env("WHATSAPP_ENABLED", "false").strip().lower() == "true"
+
+
 # --------------------------------------------------------------------------- #
 # Global operational constants
 # --------------------------------------------------------------------------- #
@@ -503,6 +518,7 @@ class OperationalLimits:
     slot_search_filler_delay_seconds: float = 1.5  # silence before "one moment, please"
     otp_length: int = int(_optional_env("OTP_LENGTH", "4"))
     slot_hold_duration_seconds: int = 120
+    whatsapp_timeout_seconds: float = 5.0  # longest the caller waits for a WhatsApp message to go out
     modification_cutoff_hours: int = 24
     pipeline_latency_budget_ms: int = 800
 

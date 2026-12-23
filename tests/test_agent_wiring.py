@@ -111,3 +111,14 @@ async def test_slot_search_plays_a_wait_message_in_the_callers_language(language
     await agent.select_clinical_need(RunCtx(), specialty_id="10")
     assert agent.call.ctx.state == CallState.FETCH_SLOTS
     assert len(fillers) == 1 and fillers[0][0].startswith(word) and fillers[0][1] > 0
+
+
+async def test_whatsapp_question_exposes_only_its_own_tool():
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    agent.call.ctx = agent.call.ctx.evolve(
+        state=CallState.WHATSAPP_CONSENT, mobile_on_file="0551234567",
+        pending_message={"event": "booking_confirmed", "appointment_id": "101"})
+    await agent.on_enter()
+    assert "submit_whatsapp_consent" in tool_names(agent) and "confirm_action" not in tool_names(agent)
+    await agent.submit_whatsapp_consent(None, agreed=True)
+    assert agent.call.ctx.state == CallState.CLOSING

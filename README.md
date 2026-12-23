@@ -26,7 +26,8 @@ NPHIES lookup) -> VERIFY_IDENTITY (DOB always, even when caller ID matches; 2 mi
 create patient.
 
 Booking: NARROW_CLINICAL_NEED (follow-up shortcut, Stage-2 NPHIES; not eligible -> self-pay) ->
-FETCH_SLOTS (2 offers) -> 120 s hold -> CONFIRM_BOOKING -> commit + SMS -> CLOSING.
+FETCH_SLOTS (2 offers) -> 120 s hold -> CONFIRM_BOOKING -> commit ->
+WHATSAPP_CONSENT (once per call, only with `WHATSAPP_ENABLED=true`) -> WhatsApp, or SMS if not sent -> CLOSING.
 
 Reschedule / cancel: FETCH_UPCOMING_APPOINTMENTS -> 24 h cutoff (<= 24 h -> reception) ->
 GATHER_RESCHEDULE_PREFERENCE -> FETCH_SLOTS (same doctor) -> hold -> CONFIRM_RESCHEDULE (NPHIES
