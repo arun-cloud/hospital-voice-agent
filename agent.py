@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from typing import Any, AsyncIterator, Literal, Mapping, Optional
 
@@ -74,6 +75,7 @@ from config import (
     CallState,
     Language,
 )
+import demo_feed
 from escalation import EscalationEngine
 from his_client import HISClient
 from state_machine import (
@@ -92,6 +94,10 @@ _TRANSCRIPT_ACTIONS = frozenset({
     "report_unclear_input", "submit_new_patient_details", "submit_whatsapp_consent",
 })
 _MAX_PENDING_TURNS = 3  # a number said over a few short turns ("zero five" ... "seven six eight ...")
+
+# The demo starter registers the agent under its own name, so a demo call can never
+# reach a normal worker that is connected to the real gateway.
+AGENT_NAME = os.getenv("AGENT_NAME", "hospital-voice-agent")
 
 server = AgentServer()
 
@@ -166,6 +172,7 @@ class HospitalAgent(Agent):
         super().__init__(instructions=build_instructions(call.fsm, call.ctx))
         self._all_tools = {tool.info.name: tool for tool in self.tools}
         self._ending = False
+        self.feed: Optional[demo_feed.DemoFeed] = None  # demo call screen only
 
     async def on_enter(self) -> None:
         await self._sync_tools()
@@ -206,6 +213,8 @@ class HospitalAgent(Agent):
             await self._sync_tools()
         if new.is_terminal and not old.is_terminal:
             self._on_terminal(new)
+        if self.feed is not None:
+            self.feed.publish(new)
 
     async def _sync_tools(self) -> None:
         names = allowed_actions(self.call.ctx.state)
@@ -574,7 +583,7 @@ async def _caller_number(job_ctx: JobContext) -> Optional[str]:
     
 
 
-@server.rtc_session(agent_name="hospital-voice-agent")
+@server.rtc_session(agent_name=AGENT_NAME)
 async def entrypoint(job_ctx: JobContext) -> None:
     await job_ctx.connect()
 
@@ -700,6 +709,9 @@ async def entrypoint(job_ctx: JobContext) -> None:
         room=job_ctx.room,
         room_input_options=RoomInputOptions(noise_cancellation=noise_cancellation.BVC()),
     )
+    if demo_feed.enabled():
+        agent.feed = demo_feed.DemoFeed(job_ctx.room, call.fsm)
+        agent.feed.publish(call.ctx)
     session.say(
         BILINGUAL_GREETING.format(hospital_name=HOSPITAL_NAME, hospital_name_ar=HOSPITAL_NAME_AR),
         allow_interruptions=True,
