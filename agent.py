@@ -14,6 +14,9 @@ Who decides what:
   - After every turn the agent swaps its instructions to the new CURRENT
     STEP and exposes only the tools that step allows, so the model cannot
     jump ahead (e.g. book before identity is verified).
+  - `HospitalAgent.llm_node` skips the LLM where it is not needed: a plain
+    answer (yes/no, ID, mobile, code) is read in code, and a reply with a fixed
+    line (phrases.py) is spoken as it is. Everything else goes to the LLM.
   - Guards that must not depend on the model run here in code: the
     emergency keyword check on every final transcript, DTMF keypad input,
     and releasing slot holds when the room shuts down.
@@ -25,8 +28,10 @@ lives only in that process's memory.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Any, Mapping, Optional
+import time
+from typing import Any, AsyncIterator, Literal, Mapping, Optional
 
 from dotenv import load_dotenv
 
@@ -42,10 +47,13 @@ from livekit.agents import (
     AgentServer,
     AgentSession,
     JobContext,
+    ModelSettings,
     RoomInputOptions,
     RunContext,
     cli,
     function_tool,
+    llm,
+    utils,
 )
 from livekit.plugins import deepgram, fishaudio, noise_cancellation, openai as lk_openai, silero
 
@@ -71,6 +79,7 @@ from his_client import HISClient
 from state_machine import (
     CallContext,
     HospitalFSM,
+    SpokenAnswer,
     TurnResult,
     allowed_actions,
     new_call_context,
@@ -79,7 +88,9 @@ from state_machine import (
 logger = logging.getLogger("agent")
 
 # Actions that read the caller's own words (digits, yes/no) in code.
-_TRANSCRIPT_ACTIONS = frozenset({"report_unclear_input", "submit_new_patient_details"})
+_TRANSCRIPT_ACTIONS = frozenset({
+    "report_unclear_input", "submit_new_patient_details", "submit_whatsapp_consent",
+})
 _MAX_PENDING_TURNS = 3  # a number said over a few short turns ("zero five" ... "seven six eight ...")
 
 server = AgentServer()
@@ -101,18 +112,25 @@ class HospitalCallSession:
         self.ctx: CallContext = new_call_context(caller_number=caller_number)
         self.lock = asyncio.Lock()
         self.dtmf_buffer = ""
-        # Caller turns since the last FSM turn. Digits (ID, mobile) are taken from
-        # here in code, never from the model's rewrite of them.
+        self.last_result: Optional[TurnResult] = None  # what the agent was last told to say
+        # Caller turns since the last FSM turn or the last full agent reply. Digits
+        # (ID, mobile) are taken from here in code, never from the model's rewrite.
         self.user_turns: list[str] = []
 
     def add_user_turn(self, text: str) -> None:
         if text and text.strip():
-            self.user_turns = [*self.user_turns, text.strip()][-_MAX_PENDING_TURNS:]
+            self.user_turns = [*self.user_turns, " ".join(text.split())][-_MAX_PENDING_TURNS:]
 
     def take_transcript(self) -> str:
-        """What the caller said since the last FSM turn, and start afresh."""
-        text, self.user_turns = " ".join(self.user_turns), []
+        """What the caller said since the last FSM turn, one turn per line, and
+        start afresh."""
+        text, self.user_turns = "\n".join(self.user_turns), []
         return text
+
+    def is_last_line(self, item: Any) -> bool:
+        """The caller heard the whole of the fixed line the FSM gave last."""
+        line = self.last_result.speech if self.last_result else None
+        return bool(line) and not item.interrupted and (item.text_content or "").split() == line.split()
 
 
 def build_instructions(fsm: HospitalFSM, ctx: CallContext) -> str:
@@ -121,6 +139,21 @@ def build_instructions(fsm: HospitalFSM, ctx: CallContext) -> str:
     else:
         base = SYSTEM_PROMPTS[ctx.language].format(hospital_name=HOSPITAL_NAME)
     return f"{base}\n\n{fsm.describe(ctx)}"
+
+
+def _is_message(item: Any, *roles: str) -> bool:
+    return item.type == "message" and item.role in roles
+
+
+def _tool_call(answer: SpokenAnswer) -> llm.ChatChunk:
+    """The tool call the LLM would have made for this answer."""
+    args = answer.args
+    if answer.action == "submit_new_patient_details":
+        [(item, value)] = args.items()
+        args = {"item": item, "value": value if isinstance(value, str) else "yes" if value else "no"}
+    call = llm.FunctionToolCall(
+        name=answer.action, arguments=json.dumps(args), call_id=utils.shortuuid("call_"))
+    return llm.ChatChunk(id=utils.shortuuid("read_"), delta=llm.ChoiceDelta(role="assistant", tool_calls=[call]))
 
 
 # --------------------------------------------------------------------------- #
@@ -165,6 +198,7 @@ class HospitalAgent(Agent):
         old = self.call.ctx
         new = result.ctx
         self.call.ctx = new
+        self.call.last_result = result
         if old.language != new.language and new.language is not None:
             self._switch_language(new.language)
         if old.state != new.state or old.language != new.language or result.accepted:
@@ -197,12 +231,83 @@ class HospitalAgent(Agent):
     def _on_terminal(self, ctx: CallContext) -> None:
         logger.info("Session %s: terminal state %s", ctx.session_id, ctx.state.value)
         if ctx.state in (CallState.END_CALL, CallState.EMERGENCY_ESCALATION):
-            # Hang up once the goodbye / 997 advice has been spoken.
+            # Hang up once the goodbye / 997 advice has been spoken (on_item_added).
             self._ending = True
         # HUMAN_RECEPTION_HANDOFF: EscalationEngine has already invoked the
         # transfer sink (SIP REFER once telephony is wired); the agent stays
         # on the line with no tools and only tells the caller they are being
         # transferred.
+
+    def on_item_added(self, item: Any) -> bool:
+        """Follow the conversation. True when the goodbye or the 997 advice has
+        been heard in full, so the call can be closed."""
+        role = getattr(item, "role", None)
+        if role == "user":
+            # The whole committed user turn (all final segments), before the LLM's tools run.
+            self.call.add_user_turn(item.text_content or "")
+        elif role == "assistant" and not item.interrupted:
+            # The caller now answers this reply: older words no longer belong to the answer.
+            self.call.user_turns = []
+            return self._ending and self.call.is_last_line(item)
+        return False
+
+    # ------------------------------------------------------------------- #
+    # Turns that need no LLM call
+    # ------------------------------------------------------------------- #
+
+    async def llm_node(
+        self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
+    ) -> AsyncIterator[llm.ChatChunk | str]:
+        reply = await self._reply_without_llm(chat_ctx, tools)
+        if reply is not None:
+            yield reply
+            return
+        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+            yield chunk
+
+    async def _reply_without_llm(
+        self, chat_ctx: llm.ChatContext, tools: list[llm.Tool]
+    ) -> Optional[llm.ChatChunk | str]:
+        """The fixed line for the last FSM turn, or the tool call for a plain
+        answer. None: ask the LLM. Changes nothing itself, because LiveKit may
+        start a reply early and throw it away."""
+        last = self.call.last_result
+        if self._ending and last and last.speech:
+            return last.speech  # the caller spoke over the goodbye: say it again
+        items = list(chat_ctx.items)
+        if last and any(_is_message(i, "system") and i.text_content == last.say for i in items):
+            return None  # generate_reply() asked the LLM to word this result
+        items = [i for i in items if i.type in ("function_call", "function_call_output")
+                 or _is_message(i, "user", "assistant")]
+
+        if items and items[-1].type == "function_call_output":
+            several = len(items) > 1 and items[-2].type == "function_call_output"
+            if last and items[-1].output == last.say and not several:
+                return last.speech
+            return None
+
+        turns: list[str] = []
+        while items and _is_message(items[-1], "user"):
+            turns.insert(0, items.pop().text_content or "")
+        if not turns:
+            return None
+        heard = bool(items) and _is_message(items[-1], "assistant") and self.call.is_last_line(items[-1])
+        answer = self.call.fsm.read_answer(self.call.ctx, turns, question_heard=heard)
+        if answer is None or answer.action not in {t.info.name for t in tools if hasattr(t, "info")}:
+            return None
+        if not answer.complete:
+            # Half a number: the caller may only be pausing. If they go on, their
+            # new turn replaces this reply.
+            await self._wait_for_silence(LIMITS.digit_pause_seconds)
+        logger.info("Session %s: %s read without the LLM", self.call.ctx.session_id, answer.action)
+        return _tool_call(answer)
+
+    async def _wait_for_silence(self, seconds: float) -> None:
+        quiet_since = time.monotonic()
+        while time.monotonic() - quiet_since < seconds:
+            if self.session.user_state == "speaking":
+                quiet_since = time.monotonic()
+            await asyncio.sleep(0.1)
 
     # ------------------------------------------------------------------- #
     # Tools (the LLM extracts; the FSM decides)
@@ -285,26 +390,24 @@ class HospitalAgent(Agent):
     async def submit_new_patient_details(
         self,
         run_ctx: RunContext,
-        full_name: Optional[str] = None,
-        date_of_birth: Optional[str] = None,
-        id_number: Optional[str] = None,
-        mobile: Optional[str] = None,
-        mobile_confirmed: Optional[bool] = None,
+        item: Literal["full_name", "date_of_birth", "id_number", "mobile", "mobile_confirmed"],
+        value: str,
     ) -> str:
-        """Submit the new-patient detail the caller just gave (one per turn is normal).
+        """Submit the one new-patient detail the caller just gave or corrected. Never send a
+        detail again that did not change. For two details in one sentence, call it twice.
 
         Args:
-            full_name: Patient's full name.
-            date_of_birth: Gregorian date as YYYY-MM-DD.
-            id_number: 10-digit National ID, Iqama or Border number, digits exactly as heard.
-            mobile: Saudi mobile number, the digits exactly as heard (never add, drop or fix one).
-            mobile_confirmed: the caller's answer after you read the mobile number back: true for
-                yes, false for no or "I'll repeat it"; otherwise omit.
+            item: Which detail it is.
+            value: full_name: the patient's full name. date_of_birth: Gregorian date as YYYY-MM-DD.
+                id_number: the 10-digit National ID, Iqama or Border number, digits exactly as heard.
+                mobile: the Saudi mobile number, digits exactly as heard (never add, drop or fix one).
+                mobile_confirmed: the caller's answer after you read the mobile number back: "yes",
+                or "no" for no or "I'll repeat it".
         """
-        return await self.act(
-            "submit_new_patient_details", full_name=full_name, date_of_birth=date_of_birth,
-            id_number=id_number, mobile=mobile, mobile_confirmed=mobile_confirmed,
-        )
+        detail: Any = value
+        if item == "mobile_confirmed":
+            detail = {"yes": True, "true": True, "no": False, "false": False}.get(value.strip().lower())
+        return await self.act("submit_new_patient_details", **{item: detail})
 
     @function_tool()
     async def verify_otp_code(self, run_ctx: RunContext, code: str) -> str:
@@ -530,7 +633,11 @@ async def entrypoint(job_ctx: JobContext) -> None:
             return
         await agent.apply(result)
         session.interrupt()
-        session.generate_reply(instructions=result.say)
+        if result.speech:
+            # The goodbye and the 997 advice are said once, in full, before the call closes.
+            session.say(result.speech, allow_interruptions=not agent._ending)
+        else:
+            session.generate_reply(instructions=result.say)
 
     async def guard_transcript(transcript: str) -> None:
         try:
@@ -549,10 +656,19 @@ async def entrypoint(job_ctx: JobContext) -> None:
 
     @session.on("conversation_item_added")
     def _on_item_added(ev: Any) -> None:
-        # The whole committed user turn (all final segments), before the LLM's tools run.
-        item = ev.item
-        if getattr(item, "role", None) == "user":
-            call.add_user_turn(getattr(item, "text_content", None) or "")
+        if agent.on_item_added(ev.item):
+            logger.info("Session %s: closing call", call.ctx.session_id)
+            session.shutdown()
+
+    async def delete_room() -> None:
+        await job_ctx.delete_room()
+
+    @session.on("close")
+    def _on_close(ev: Any) -> None:
+        # The agent ended the call: disconnect the caller too, not only the agent.
+        if agent._ending:
+            job_ctx.add_shutdown_callback(delete_room)
+            job_ctx.shutdown(reason="call completed")
 
     async def handle_dtmf(digit: str) -> None:
         try:
@@ -578,23 +694,6 @@ async def entrypoint(job_ctx: JobContext) -> None:
     @job_ctx.room.on("sip_dtmf_received")
     def _on_dtmf(dtmf: rtc.SipDTMF) -> None:
         asyncio.create_task(handle_dtmf(dtmf.digit))
-
-    closing: dict[str, bool] = {"started": False}
-
-    async def close_after(handle: Any) -> None:
-        try:
-            await handle.wait_for_playout()
-        finally:
-            logger.info("Session %s: closing call", call.ctx.session_id)
-            session.shutdown()
-
-    @session.on("speech_created")
-    def _on_speech_created(ev: Any) -> None:
-        # The first speech after END_CALL / EMERGENCY is the goodbye or the
-        # 997 advice: hang up once it has been played.
-        if agent._ending and not closing["started"]:
-            closing["started"] = True
-            asyncio.create_task(close_after(ev.speech_handle))
 
     await session.start(
         agent=agent,

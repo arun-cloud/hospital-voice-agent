@@ -225,12 +225,12 @@ STATE_GUIDANCE: dict["CallState", str] = {
     CallState.NEW_PATIENT_DETAILS: (
         "Ask ONE question per turn, in this order: full name, date of birth, ID number, mobile. "
         "Ask only for the item named in 'Next' below. As soon as you hear an answer, call "
-        "submit_new_patient_details with only that item, then say the read-back the tool gives "
+        "submit_new_patient_details with that item and its value, then say the read-back the tool gives "
         "you. Never tell the caller a format unless the tool tells you to. Convert the date yourself "
         "to YYYY-MM-DD (Gregorian). Pass the ID and mobile digits exactly as heard: never add, drop "
         "or fix a digit (ignore words around them, even misheard ones like 'Gamma'). After the "
         "mobile read-back, if the caller says no or that they will repeat it, call the tool with "
-        "mobile_confirmed=false (and the new number if they said one). "
+        "item mobile_confirmed and value no; if they said a new number, send that with item mobile instead. "
         "If they correct an item, call the tool again with the corrected value."
     ),
     CallState.SMS_OTP_CHALLENGE: (
@@ -517,6 +517,7 @@ class OperationalLimits:
     slot_search_concurrency: int = 10  # doctors checked at the same time (protects the HIS database)
     slot_search_budget_seconds: float = 10.0  # longest the caller waits for one slot search
     slot_search_filler_delay_seconds: float = 1.5  # silence before "one moment, please"
+    digit_pause_seconds: float = 1.5   # silence after half a number before it is taken as it is
     otp_length: int = int(_optional_env("OTP_LENGTH", "4"))
     slot_hold_duration_seconds: int = 120
     whatsapp_timeout_seconds: float = 5.0  # longest the caller waits for a WhatsApp message to go out

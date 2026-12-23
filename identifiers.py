@@ -7,6 +7,7 @@ used by the FSM, the HIS client and tests alike.
   - normalize_digits: Arabic-Indic / Persian digits -> ASCII, strip spaces,
     hyphens and other separators.
   - extract_spoken_digits: all digits in a spoken answer (numerals or words).
+  - newest_number: the number said over the last few turns.
   - extract_id_digits: the 10 ID digits from a spoken answer, ignoring words
     around them ("my Iqama number is ...") and digit words ("two one ...").
   - validate_saudi_id: 10-digit National ID (1...), Iqama (2...) with the
@@ -21,7 +22,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
-from typing import Optional
+from typing import Optional, Sequence
 
 _DIGIT_MAP = str.maketrans(
     "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
@@ -87,6 +88,17 @@ def extract_id_digits(text: str) -> Optional[str]:
     is 2...")."""
     digits = extract_spoken_digits(text)
     return digits if len(digits) == 10 else None
+
+
+def newest_number(turns: Sequence[str]) -> str:
+    """The number the caller means after saying it over one or more turns.
+    A complete number in the latest turn wins over leftovers of an earlier try;
+    otherwise the turns are read as parts of one number."""
+    for start in range(len(turns) - 1, 0, -1):
+        digits = extract_spoken_digits(" ".join(turns[start:]))
+        if len(digits) == 10 or normalize_saudi_mobile(digits):
+            return digits
+    return extract_spoken_digits(" ".join(turns))
 
 
 def luhn_valid(number: str) -> bool:

@@ -1,6 +1,6 @@
 from identifiers import (
-    IdType, extract_id_digits, extract_spoken_digits, luhn_valid, mask_digits, mask_id, normalize_digits, normalize_saudi_mobile,
-    parse_dob, validate_saudi_id,
+    IdType, extract_id_digits, extract_spoken_digits, luhn_valid, mask_digits, mask_id, newest_number, normalize_digits,
+    normalize_saudi_mobile, parse_dob, validate_saudi_id,
 )
 from fakes import make_valid_id
 
@@ -74,3 +74,10 @@ def test_extract_spoken_digits_keeps_every_digit_in_order():
     assert extract_spoken_digits("Zero five. Seven six eight. One four three six four.") == "0576814364"
     assert extract_spoken_digits("صفر خمسة ٥٠١") == "05501"
     assert extract_spoken_digits("No. Sorry. I will repeat the number again.") == ""
+
+
+def test_newest_number_ignores_leftovers_of_an_earlier_try():
+    assert newest_number(["Zero five.", "Seven six eight. One four three six four."]) == "0576814364"
+    assert newest_number(["six four", "0 5 7 6 8 1 4 3 6 4"]) == "0576814364"
+    assert newest_number(["5 5 5", "0 5 7 6 8", "1 4 3 6 4"]) == "0576814364"
+    assert newest_number(["No.", "Sorry."]) == "" and newest_number([]) == ""

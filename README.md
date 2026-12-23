@@ -18,6 +18,10 @@ The LLM never picks the next step. It extracts what the caller said and calls a 
 validates it, calls the gateway and decides the next state. After every turn the agent exposes
 only the tools the new state allows.
 
+For speed, most turns need no LLM call or only one (`HospitalAgent.llm_node`): a plain answer (yes/no,
+ID, mobile, OTP) is read in code, and a fixed reply is spoken as written in `phrases.py`. The LLM still
+handles unclear answers, the choice of clinic, and Arabic replies that hold English names.
+
 ## Call flow (per the implementation spec)
 GREETING (bilingual, DTMF 1 = Arabic, 2 = English, intent shortcut) -> COLLECT_IDENTIFIER
 (10-digit ID, Arabic digits normalised, Luhn for National ID / Iqama, combined HIS + Stage-1
@@ -43,6 +47,8 @@ on hang-up / room teardown; IDs and OTPs masked in logs.
 | `config.py` | Enums (states, intents), prompts and per-state guidance, keyterms, limits, env config |
 | `identifiers.py` | Arabic digit normalisation, Saudi ID / Luhn validation, mobile and DOB parsing, PII masking |
 | `state_machine.py` | The FSM: `handle_turn`, `check_transcript`, `handle_dtmf`, `cleanup_holds` |
+| `phrases.py` | The fixed lines the agent speaks, in English and Arabic |
+| `answers.py` | Strict readers for plain spoken answers (yes/no, first visit, "for me") |
 | `his_client.py` | Async HIS Gateway / NPHIES client implementing the spec's gateway contract |
 | `escalation.py` | Emergency keyword detection, escalation logging, SIP transfer stub |
 | `agent.py` | LiveKit entrypoint: pipeline, tools, language switching, DTMF, emergency hook |

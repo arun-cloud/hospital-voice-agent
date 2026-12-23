@@ -17,6 +17,10 @@ Design:
   - `TurnResult.say` is the instruction for what the agent should say next.
     `describe(ctx)` renders the CURRENT STEP block (state guidance plus the
     data the caller needs to hear: slots, appointments, read-backs).
+  - `TurnResult.speech` is the exact line to speak (phrases.py). It is None when
+    the step needs judgement; then the LLM words the reply from `say`.
+  - `read_answer` reads plain answers (yes/no, ID, mobile, OTP) in code, so the
+    LLM is only asked about answers that need understanding.
   - No LiveKit, STT or TTS here: this is pure business logic, unit-tested
     with a fake gateway.
   - Logs carry state names, actions and masked identifiers only.
@@ -30,8 +34,16 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
+from answers import (
+    clear_yes_no,
+    for_self as says_for_self,
+    has_unreadable_number,
+    is_only_a_number,
+    says_both_yes_and_no,
+    visited_before as says_visited_before,
+)
 from config import (
     LANGUAGE_ALIASES,
     LIMITS,
@@ -53,7 +65,18 @@ from his_client import (
     parse_local,
     riyadh_now,
 )
-from identifiers import extract_id_digits, extract_spoken_digits, mask_id, normalize_digits, to_ascii_digits, normalize_saudi_mobile, parse_dob, validate_saudi_id
+from identifiers import (
+    extract_id_digits,
+    extract_spoken_digits,
+    mask_id,
+    newest_number,
+    normalize_digits,
+    normalize_saudi_mobile,
+    parse_dob,
+    to_ascii_digits,
+    validate_saudi_id,
+)
+from phrases import PHRASES, phrase
 
 logger = logging.getLogger("state_machine")
 
@@ -237,6 +260,31 @@ class TurnResult:
     ctx: CallContext
     say: str
     accepted: bool = True
+    speech: Optional[str] = None  # exact words to speak; None = the LLM words the reply
+
+
+@dataclass(frozen=True)
+class SpokenAnswer:
+    """What the caller said, read in code: the action to run and its arguments."""
+    action: str
+    args: dict[str, Any]
+    complete: bool = True  # False: a number with digits still missing; the caller may only be pausing
+
+
+# Yes/no steps: the action, its argument, and words that also mean yes there.
+_YES_NO_STEPS: dict[CallState, tuple[str, str, frozenset[str]]] = {
+    CallState.NEW_PATIENT_CONSENT: (SUBMIT_PDPL_CONSENT, "consented", frozenset()),
+    CallState.SAFETY_CHECK: (SUBMIT_SAFETY_ANSWER, "severe", frozenset()),
+    CallState.CONFIRM_BOOKING: (CONFIRM_ACTION, "confirmed", frozenset({"book", "احجز", "احجزه"})),
+    CallState.CONFIRM_RESCHEDULE: (CONFIRM_ACTION, "confirmed", frozenset({"move", "change", "غيره"})),
+    CallState.CONFIRM_CANCEL: (CONFIRM_ACTION, "confirmed", frozenset({"cancel", "الغيه"})),
+    CallState.CAPTURE_CANCELLATION_REASON: (PROVIDE_CANCELLATION_REASON, "wants_reschedule_instead", frozenset()),
+    CallState.WHATSAPP_CONSENT: (SUBMIT_WHATSAPP_CONSENT, "agreed", frozenset({"send", "ارسل", "ارسله"})),
+}
+_MIN_NUMBER_PART = 3  # fewer digits than this may just be words ("one moment", "two of us")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+# After these lines the question is a repeat, so its short form is enough.
+_ASK_AGAIN = frozenset({"not_caught", "date_not_caught", "yes_or_no", "otp_length"})
 
 
 # --------------------------------------------------------------------------- #
@@ -357,15 +405,51 @@ def speak_time(iso_local: str, language: Optional[str] = "en") -> str:
         value = parse_local(iso_local)
     except ValueError:
         return iso_local
+    return f"{_speak_day(value, language)} {_speak_clock(value, language)}"
+
+
+def _speak_day(value: datetime, language: Optional[str]) -> str:
+    year = f" {value.year}" if value.year != riyadh_now().year else ""
+    if (language or "en").startswith("ar"):
+        return f"{_AR_DAYS[value.weekday()]} {value.day} {_AR_MONTHS[value.month - 1]}{year}"
+    return f"{value.strftime('%A')}, {value.day} {value.strftime('%B')}{year}"
+
+
+def _speak_clock(value: datetime, language: Optional[str]) -> str:
     hour12 = value.hour % 12 or 12
     clock = f"{hour12}" if value.minute == 0 else f"{hour12}:{value.minute:02d}"
-    show_year = value.year != riyadh_now().year
     if (language or "en").startswith("ar"):
         period = "صباحاً" if value.hour < 12 else ("ظهراً" if value.hour == 12 else "مساءً")
-        year = f" {value.year}" if show_year else ""
-        return f"{_AR_DAYS[value.weekday()]} {value.day} {_AR_MONTHS[value.month - 1]}{year} الساعة {clock} {period}"
-    year = f" {value.year}" if show_year else ""
-    return f"{value.strftime('%A')}, {value.day} {value.strftime('%B')}{year} at {clock} {'AM' if value.hour < 12 else 'PM'}"
+        return f"الساعة {clock} {period}"
+    return f"at {clock} {'AM' if value.hour < 12 else 'PM'}"
+
+
+def speak_name(name: str, *, keep_short: bool = False) -> str:
+    """The hospital system stores names in capitals; the voice may spell those out.
+    `keep_short` leaves short clinic names such as ENT in capitals."""
+    return " ".join(
+        w.title() if w.isupper() and not (keep_short and len(w) <= 3) else w for w in (name or "").split()
+    )
+
+
+def speak_slots(slots: Sequence[dict[str, Any]], language: Optional[str] = "en") -> str:
+    """The offered times in one phrase, without repeating a doctor or a day:
+    'Dr. Sami on Monday, 7 December at 11 AM, or at 12 PM'."""
+    arabic = (language or "en").startswith("ar")
+    parts: list[str] = []
+    last_doctor = last_day = None
+    for slot in slots:
+        value = parse_local(slot["start_time"])
+        doctor = speak_name(slot.get("doctor_name") or "") or ("الدكتور" if arabic else "the doctor")
+        day, clock = _speak_day(value, language), _speak_clock(value, language)
+        words = []
+        if doctor != last_doctor:
+            words.append(doctor)
+        if doctor != last_doctor or day != last_day:
+            words.append(f"يوم {day}" if arabic else f"on {day}")
+        parts.append(" ".join([*words, clock]))
+        last_doctor, last_day = doctor, day
+    return ("، أو " if arabic else ", or ").join(parts)
 
 
 _EN_ONES = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -426,7 +510,7 @@ _NEW_PATIENT_QUESTIONS: tuple[tuple[str, str], ...] = (
                   "on the keypad)"),
     ("mobile", "a Saudi mobile number for SMS messages"),
     ("mobile_confirmed", "whether the mobile number you read back is correct (call "
-                         "submit_new_patient_details with mobile_confirmed=true or false)"),
+                         "submit_new_patient_details with item mobile_confirmed and value yes or no)"),
 )
 
 
@@ -502,11 +586,13 @@ class HospitalFSM:
                 ctx,
                 EscalationSignal.his_api_unavailable(str(exc)),
                 "The hospital system is not responding.",
+                lead="why_system_down",
             )
         except Exception as exc:  # never let a bug drop the call silently
             logger.exception("Session %s: unhandled error in %s", ctx.session_id, action)
             result = await self._handoff(
-                ctx, EscalationSignal.unhandled_exception(type(exc).__name__), "Something went wrong on our side."
+                ctx, EscalationSignal.unhandled_exception(type(exc).__name__), "Something went wrong on our side.",
+                lead="why_error",
             )
 
         if result.ctx.state != before:
@@ -552,6 +638,61 @@ class HospitalFSM:
             return 10
         if ctx.state == CallState.SMS_OTP_CHALLENGE:
             return LIMITS.otp_length
+        return None
+
+    def read_answer(
+        self, ctx: CallContext, turns: Sequence[str], *, question_heard: bool
+    ) -> Optional[SpokenAnswer]:
+        """Read a plain answer without the LLM: an ID, a mobile number, a code, or
+        a clear yes or no. None means the LLM must read it. `turns` is what the
+        caller said since the agent last spoke. A yes or no counts only when the
+        caller heard the whole question it answers (`question_heard`)."""
+        if ctx.language is None or ctx.is_terminal:
+            return None
+        text = " ".join(turns)
+        length = self.expected_dtmf_length(ctx)
+        if length and extract_spoken_digits(text):
+            return self._read_number(ctx, turns, length)
+        return self._read_yes_no(ctx, text) if question_heard else None
+
+    def _read_number(self, ctx: CallContext, turns: Sequence[str], length: int) -> Optional[SpokenAnswer]:
+        text = " ".join(turns)
+        if has_unreadable_number(text) or "?" in text or "؟" in text:
+            return None
+        if ctx.state == CallState.SMS_OTP_CHALLENGE:
+            digits = extract_spoken_digits(text)
+            action, name, complete = VERIFY_OTP_CODE, "code", len(digits) == length
+        elif self._expects_mobile(ctx):
+            digits = newest_number(turns)
+            action, name = SUBMIT_NEW_PATIENT_DETAILS, "mobile"
+            complete = normalize_saudi_mobile(digits) is not None
+        else:
+            digits = newest_number(turns)
+            action = SUBMIT_IDENTIFIER if ctx.state == CallState.COLLECT_IDENTIFIER else SUBMIT_NEW_PATIENT_DETAILS
+            name, complete = "id_number", len(digits) == length
+        if complete:
+            return SpokenAnswer(action, {name: digits})
+        if _MIN_NUMBER_PART <= len(digits) < length and is_only_a_number(text):
+            return SpokenAnswer(action, {name: digits}, complete=False)
+        return None
+
+    def _read_yes_no(self, ctx: CallContext, text: str) -> Optional[SpokenAnswer]:
+        if ctx.state == CallState.CHECK_PATIENT_STATUS:
+            if ctx.booking_for_self is None:
+                return SpokenAnswer(SUBMIT_PATIENT_STATUS, {"for_self": True}) if says_for_self(text) else None
+            visited = says_visited_before(text)
+            return None if visited is None else SpokenAnswer(SUBMIT_PATIENT_STATUS, {"visited_before": visited})
+        if ctx.state == CallState.NEW_PATIENT_DETAILS and self._awaiting_mobile_yes_no(ctx):
+            correct = clear_yes_no(text)
+            return None if correct is None else SpokenAnswer(
+                SUBMIT_NEW_PATIENT_DETAILS, {"mobile_confirmed": correct})
+        if ctx.state == CallState.CLOSING:
+            # Only "no, thank you": after a yes the LLM hears what else they want.
+            return SpokenAnswer(CONFIRM_ACTION, {"confirmed": False}) if clear_yes_no(text) is False else None
+        if ctx.state in _YES_NO_STEPS:
+            action, name, extra_yes = _YES_NO_STEPS[ctx.state]
+            answer = clear_yes_no(text, extra_yes)
+            return None if answer is None else SpokenAnswer(action, {name: answer})
         return None
 
     async def cleanup_holds(self, ctx: CallContext) -> CallContext:
@@ -642,9 +783,18 @@ class HospitalFSM:
         return "\n".join(line for line in lines if line)
 
     @staticmethod
-    def _appointment_line(ctx: CallContext, appt: dict[str, Any]) -> str:
-        who = ", ".join(n for n in (appt.get("doctor_name"), appt.get("department_name")) if n) or "the clinic"
-        return f"{who}, {speak_time(appt['start_time'], _lang(ctx))}"
+    def _appointment_who(appt: dict[str, Any]) -> str:
+        return ", ".join(n for n in (appt.get("doctor_name"), appt.get("department_name")) if n) or "the clinic"
+
+    @staticmethod
+    def _speak_who(appt: dict[str, Any]) -> str:
+        doctor = speak_name(appt.get("doctor_name") or "")
+        clinic = speak_name(appt.get("department_name") or "", keep_short=True)
+        return ", ".join(n for n in (doctor, clinic) if n) or "the clinic"
+
+    @classmethod
+    def _appointment_line(cls, ctx: CallContext, appt: dict[str, Any]) -> str:
+        return f"{cls._appointment_who(appt)}, {speak_time(appt['start_time'], _lang(ctx))}"
 
     @staticmethod
     def _sent_note(sent_by: Optional[str]) -> str:
@@ -664,15 +814,142 @@ class HospitalFSM:
             )
         return "Payment mode: Self-pay (cash)."
 
-    def _result(self, ctx: CallContext, note: str = "") -> TurnResult:
+    def _result(
+        self, ctx: CallContext, note: str = "", *, lead: str | tuple[str, ...] | None = None,
+        ask: Optional[str] = None, **values: Any,
+    ) -> TurnResult:
+        """`note` tells the LLM what happened. `lead` and `ask` are phrases.py keys
+        that say the same to the caller: `lead` before the step's question ("" when
+        the question alone is enough), `ask` instead of it. `values` fill them in."""
         text = f"{note}\n{self.describe(ctx)}" if note else self.describe(ctx)
-        return TurnResult(ctx, text.strip())
+        return TurnResult(ctx, text.strip(), speech=self._speech(ctx, note, lead, ask, values))
+
+    def _speech(
+        self, ctx: CallContext, note: str, lead: str | tuple[str, ...] | None, ask: Optional[str],
+        values: dict[str, Any],
+    ) -> Optional[str]:
+        """The exact line to speak, or None when the LLM must word it: a note with
+        no phrase for it, or a step with no fixed question."""
+        if ctx.state == CallState.EMERGENCY_ESCALATION and ctx.language is None:
+            return f"{phrase('emergency', Language.ARABIC)} {phrase('emergency', Language.ENGLISH)}"
+        if ctx.language is None or (note and lead is None and ask is None):
+            return None
+        question = phrase(ask, ctx.language, **values) if ask else self._question(ctx, again=lead in _ASK_AGAIN)
+        if question is None:
+            return None
+        before = (lead,) if isinstance(lead, str) else lead or ()
+        spoken = " ".join([*(phrase(key, ctx.language, **values) for key in before if key), question])
+        if ctx.language == Language.ARABIC and _LATIN_RE.search(spoken):
+            # Doctor, clinic and patient names come in English from the hospital
+            # system. The LLM says them in Arabic; the voice would misread them.
+            return None
+        return spoken
+
+    def _question(self, ctx: CallContext, again: bool = False) -> Optional[str]:
+        """The fixed question (or closing line) of the current step. `again` picks
+        the short form where there is one. None: the LLM must word this step."""
+        def say(key: str, **values: Any) -> str:
+            # The caller may be speaking for someone else, e.g. a family member.
+            options = [f"{key}_again"] if again else []
+            options += [f"{key}_patient"] if ctx.booking_for_self is False else []
+            return phrase(next((k for k in options if k in PHRASES), key), ctx.language, **values)
+
+        state, lang = ctx.state, _lang(ctx)
+        if state == CallState.GREETING:
+            return say("ask_intent")
+        if state == CallState.CHECK_PATIENT_STATUS:
+            return say("ask_for_whom" if ctx.booking_for_self is None else "ask_visited")
+        if state == CallState.COLLECT_IDENTIFIER:
+            # A new patient is told why the ID is needed: the LLM words that.
+            return None if ctx.declared_new_patient else say("ask_id")
+        if state == CallState.VERIFY_IDENTITY:
+            return say("ask_dob")
+        if state == CallState.NEW_PATIENT_CONSENT:
+            return say("ask_consent")
+        if state == CallState.NEW_PATIENT_DETAILS:
+            field_name = self._next_new_patient_field(ctx)
+            if field_name == "mobile_confirmed":
+                return say("ask_mobile_correct", mobile=_group_digits(ctx.new_patient["mobile"]))
+            key = {"full_name": "ask_name", "date_of_birth": "ask_dob", "id_number": "ask_id",
+                   "mobile": "ask_mobile"}.get(field_name or "")
+            return say(key) if key else None
+        if state == CallState.SMS_OTP_CHALLENGE:
+            return say("ask_otp", length=LIMITS.otp_length)
+        if state == CallState.SAFETY_CHECK:
+            return say("ask_severe")
+        if state == CallState.FETCH_SLOTS and ctx.offered_slots:
+            return say("ask_which_slot" if len(ctx.offered_slots) > 1 else "ask_one_slot",
+                       options=speak_slots(ctx.offered_slots, lang))
+        if state == CallState.CONFIRM_BOOKING and ctx.selected_slot:
+            slot = ctx.selected_slot
+            if not (ctx.patient_name and slot.get("doctor_name") and ctx.specialty_name):
+                return None
+            clinic = speak_name(ctx.specialty_name, keep_short=True)
+            if ctx.language == Language.ENGLISH and not clinic.lower().endswith("clinic"):
+                clinic = f"{clinic} clinic"
+            return say("ask_book", patient=speak_name(ctx.patient_name), doctor=speak_name(slot["doctor_name"]), clinic=clinic,
+                       when=speak_time(slot["start_time"], lang), payment=self._payment_speech(ctx))
+        if state == CallState.CONFIRM_RESCHEDULE and ctx.selected_slot and ctx.target_appointment:
+            slot = ctx.selected_slot
+            if not slot.get("doctor_name"):
+                return None
+            return say("ask_move", old=speak_time(ctx.target_appointment["start_time"], lang),
+                       new=speak_time(slot["start_time"], lang), doctor=speak_name(slot["doctor_name"]),
+                       payment=self._payment_speech(ctx))
+        if state == CallState.FETCH_UPCOMING_APPOINTMENTS and ctx.upcoming:
+            separator = "، و" if ctx.language == Language.ARABIC else "; and "
+            return say("ask_which_appointment",
+                       appointments=separator.join(
+                           f"{self._speak_who(a)}, {speak_time(a['start_time'], lang)}" for a in ctx.upcoming))
+        if state in (CallState.GATHER_RESCHEDULE_PREFERENCE, CallState.CAPTURE_CANCELLATION_REASON):
+            question = say("ask_new_time" if state == CallState.GATHER_RESCHEDULE_PREFERENCE else "ask_move_instead")
+            if again or not ctx.target_appointment:
+                return question
+            found = say("appointment_found", who=self._speak_who(ctx.target_appointment),
+                        when=speak_time(ctx.target_appointment["start_time"], lang))
+            return f"{found} {question}"
+        if state == CallState.CONFIRM_CANCEL and ctx.target_appointment:
+            return say("ask_cancel", who=self._speak_who(ctx.target_appointment),
+                       when=speak_time(ctx.target_appointment["start_time"], lang))
+        if state == CallState.WHATSAPP_CONSENT:
+            return say("ask_whatsapp")
+        if state == CallState.CLOSING:
+            return say("ask_anything_else")
+        if state == CallState.HUMAN_RECEPTION_HANDOFF:
+            return say("transfer")
+        if state == CallState.EMERGENCY_ESCALATION:
+            return say("emergency")
+        if state == CallState.END_CALL:
+            name = self._caller_first_name(ctx)
+            if not name or (ctx.language == Language.ARABIC and _LATIN_RE.search(name)):
+                return say("goodbye")
+            return say("goodbye_name", name=name)
+        return None  # NARROW_CLINICAL_NEED: the caller may have said the reason already
+
+    @staticmethod
+    def _first_name(ctx: CallContext) -> str:
+        words = (ctx.patient_name or "").split()
+        return words[0].title() if words else ""
+
+    @classmethod
+    def _caller_first_name(cls, ctx: CallContext) -> str:
+        """The name to call the caller by: only when verified, and not when the
+        file is someone else's."""
+        return cls._first_name(ctx) if ctx.is_verified and ctx.booking_for_self is not False else ""
+
+    @staticmethod
+    def _payment_speech(ctx: CallContext) -> str:
+        if ctx.payment_mode == PaymentMode.INSURANCE:
+            return phrase("pay_insurance", ctx.language)
+        return phrase("pay_self_not_covered" if ctx.self_pay_notice else "pay_self", ctx.language)
 
     # ------------------------------------------------------------------- #
     # Global guards
     # ------------------------------------------------------------------- #
 
-    async def _handoff(self, ctx: CallContext, signal: EscalationSignal, note: str = "") -> TurnResult:
+    async def _handoff(
+        self, ctx: CallContext, signal: EscalationSignal, note: str = "", lead: Optional[str] = None
+    ) -> TurnResult:
         ctx = await self.cleanup_holds(ctx)
         context = {
             "state": ctx.state.value,
@@ -686,7 +963,7 @@ class HospitalFSM:
             EscalationSignal.for_reason(signal.reason, f"{signal.detail} context={context}", signal.severity),
         )
         ctx = ctx.evolve(state=CallState.HUMAN_RECEPTION_HANDOFF, escalation_reason=signal.reason.value)
-        return self._result(ctx, note)
+        return self._result(ctx, note, lead=lead)
 
     async def _emergency(self, ctx: CallContext) -> TurnResult:
         ctx = await self.cleanup_holds(ctx)
@@ -703,7 +980,9 @@ class HospitalFSM:
     async def _request_human(self, ctx: CallContext, **_: Any) -> TurnResult:
         return await self._handoff(ctx, EscalationSignal.explicit_human_request())
 
-    async def _nlu_failure(self, ctx: CallContext, note: str) -> TurnResult:
+    async def _nlu_failure(
+        self, ctx: CallContext, note: str, lead: str = "not_caught", **values: Any
+    ) -> TurnResult:
         failures = ctx.nlu_failures + 1
         ctx = ctx.evolve(nlu_failures=failures)
         if failures >= LIMITS.max_nlu_failures:
@@ -711,8 +990,9 @@ class HospitalFSM:
                 ctx,
                 EscalationSignal.for_reason(EscalationReason.NLU_RETRIES_EXHAUSTED, f"{failures} unclear answers"),
                 "I am having trouble understanding.",
+                lead="why_not_understood",
             )
-        return self._result(ctx, note)
+        return self._result(ctx, note, lead=lead, **values)
 
     async def _report_unclear(self, ctx: CallContext, transcript: str = "", **_: Any) -> TurnResult:
         # At an ID step the caller often wraps the number in words that STT mishears
@@ -730,7 +1010,8 @@ class HospitalFSM:
             ):
                 return await self._submit_new_patient_details(ctx, transcript=transcript)
             if _REPEAT_RE.search(transcript or ""):
-                return self._result(ctx, "The caller will say the number again. Say 'go ahead' briefly and listen.")
+                return self._result(ctx, "The caller will say the number again. Say 'go ahead' briefly and listen.",
+                                    ask="go_ahead")
         return await self._nlu_failure(ctx, "The answer was unclear. Politely ask again, more simply.")
 
     # ------------------------------------------------------------------- #
@@ -758,7 +1039,7 @@ class HospitalFSM:
         if parsed_intent is None:
             if intent:
                 return await self._nlu_failure(ctx, "Intent not recognised. Ask: book, reschedule or cancel?")
-            return self._result(ctx, "Language set.")
+            return self._result(ctx, "Language set.", lead="")
 
         ctx = ctx.evolve(intent=parsed_intent, nlu_failures=0)
         if ctx.state == CallState.CLOSING:
@@ -814,10 +1095,10 @@ class HospitalFSM:
             ctx.session_id, ctx.booking_for_self, ctx.visited_before,
         )
         if ctx.booking_for_self is None:
-            return self._result(ctx, "Still missing: is the appointment for the caller or for someone else?")
+            return self._result(ctx, "Still missing: is the appointment for the caller or for someone else?", lead="")
         if not self._patient_status_known(ctx):
             question = "Have you visited us before?" if ctx.booking_for_self else "Has the patient visited us before?"
-            return self._result(ctx, f"Still missing: ask '{question}'")
+            return self._result(ctx, f"Still missing: ask '{question}'", lead="")
         return self._after_patient_status(ctx)
 
     @staticmethod
@@ -847,7 +1128,7 @@ class HospitalFSM:
             if ctx.id_keypad_asks:
                 return await self._id_handoff(ctx, f"checksum failed again after keypad ask ({attempts} invalid IDs)")
             return self._ask_id_on_keypad(
-                ctx, "That ID did not pass our check; a digit was probably misheard."
+                ctx, "That ID did not pass our check; a digit was probably misheard.", lead="id_check_failed"
             )
         if attempts >= LIMITS.max_id_attempts:
             return await self._id_handoff(ctx, f"{attempts} invalid IDs")
@@ -867,14 +1148,20 @@ class HospitalFSM:
             )
         else:
             ask = "Ask them to repeat it slowly or type it."
-        return self._result(ctx, f"That ID is not valid. {reason}{readback} {ask}")
+        last_try = attempts == LIMITS.max_id_attempts - 1
+        return self._result(
+            ctx, f"That ID is not valid. {reason}{readback} {ask}",
+            lead=f"id_{check.error}" if heard and reason else "not_caught",
+            ask="repeat_id_last" if last_try else "repeat_id", heard=heard,
+        )
 
-    def _ask_id_on_keypad(self, ctx: CallContext, reason: str) -> TurnResult:
+    def _ask_id_on_keypad(self, ctx: CallContext, reason: str, lead: str) -> TurnResult:
         ctx = ctx.evolve(id_keypad_asks=ctx.id_keypad_asks + 1)
         return self._result(
             ctx,
             f"{reason} Do not read the number back. Ask them, in one short sentence, to type the "
             "10-digit ID on the phone keypad.",
+            lead=lead, ask="type_id",
         )
 
     async def _id_handoff(self, ctx: CallContext, detail: str) -> TurnResult:
@@ -883,6 +1170,7 @@ class HospitalFSM:
             EscalationSignal.for_reason(EscalationReason.ID_VALIDATION_FAILED, detail),
             "The ID could not be checked. Say one short, neutral sentence that a receptionist will "
             "help with it; do not blame the caller.",
+            lead="why_id",
         )
 
     async def _confirm_rejected_id(self, ctx: CallContext, **_: Any) -> TurnResult:
@@ -898,6 +1186,7 @@ class HospitalFSM:
             ctx,
             "The caller says the number is correct, but it did not pass our check. Say you "
             "understand, and that typing it avoids a hearing mistake.",
+            lead="id_typing_helps",
         )
 
     async def _lookup_id(self, ctx: CallContext, check: Any) -> tuple[CallContext, dict[str, Any]]:
@@ -951,18 +1240,21 @@ class HospitalFSM:
                     ctx,
                     "We could not find that ID. Do not say they are a new patient yet. Ask them to type "
                     "the 10-digit ID on the phone keypad so we can check it once more.",
+                    lead="id_not_found", ask="type_id",
                 )
             ctx = ctx.evolve(patient_found=False)
             if ctx.declared_new_patient and ctx.intent == CallIntent.BOOK:
                 return self._result(
                     ctx.evolve(state=CallState.NEW_PATIENT_CONSENT),
                     "Thank them. Continue opening their new file.",
+                    lead="thanks",
                 )
             no_match = "Tell the caller, in one short neutral sentence, that no matching record was found."
             if ctx.intent == CallIntent.BOOK:
                 return self._result(
                     ctx.evolve(state=CallState.NEW_PATIENT_CONSENT),
                     f"{no_match} Then continue as a new patient.",
+                    lead="no_record",
                 )
             return self._result(
                 ctx.evolve(state=CallState.CLOSING),
@@ -988,13 +1280,14 @@ class HospitalFSM:
         logger.info("Session %s: caller declared new patient", ctx.session_id)
         ctx = ctx.evolve(declared_new_patient=True, visited_before=False, nlu_failures=0)
         if ctx.intent != CallIntent.BOOK:
-            return self._result(ctx, "Noted: first visit.")
+            return self._result(ctx, "Noted: first visit.", lead="")
         if ctx.booking_for_self is None:
             return self._result(
                 ctx.evolve(state=CallState.CHECK_PATIENT_STATUS),
                 "Noted: first visit. Still missing: is the appointment for the caller or for someone else?",
+                lead="",
             )
-        return self._result(ctx.evolve(state=CallState.NEW_PATIENT_CONSENT), "Noted: first visit.")
+        return self._result(ctx.evolve(state=CallState.NEW_PATIENT_CONSENT), "Noted: first visit.", lead="")
 
     # ------------------------------------------------------------------- #
     # VERIFY_IDENTITY
@@ -1003,7 +1296,8 @@ class HospitalFSM:
     async def _verify_dob(self, ctx: CallContext, date_of_birth: str = "", **_: Any) -> TurnResult:
         dob = parse_dob(date_of_birth)
         if dob is None:
-            return await self._nlu_failure(ctx, "Could not understand that date. Ask for day, month and year.")
+            return await self._nlu_failure(ctx, "Could not understand that date. Ask for day, month and year.",
+                                           lead="date_not_caught")
         if dob.isoformat() == (ctx.dob_on_file or "")[:10]:
             logger.info("Session %s: identity verified by DOB (ani_match=%s)", ctx.session_id, ctx.ani_matches_file)
             return await self._route_verified(ctx.evolve(is_verified=True, nlu_failures=0))
@@ -1013,7 +1307,8 @@ class HospitalFSM:
         logger.info("Session %s: DOB mismatch, attempt %d", ctx.session_id, attempts)
         if attempts >= LIMITS.max_dob_attempts:
             return await self._start_otp(ctx, ctx.mobile_on_file, OtpPurpose.VERIFY_EXISTING)
-        return self._result(ctx, "That date of birth does not match our records. Ask them to try once more.")
+        return self._result(ctx, "That date of birth does not match our records. Ask them to try once more.",
+                            lead="dob_mismatch")
 
     async def _start_otp(
         self, ctx: CallContext, mobile: Optional[str], purpose: OtpPurpose, prefix: str = ""
@@ -1023,6 +1318,7 @@ class HospitalFSM:
                 ctx,
                 EscalationSignal.for_reason(EscalationReason.VERIFICATION_FAILED, "no mobile on file for OTP"),
                 "Identity could not be verified by phone.",
+                lead="why_identity",
             )
         challenge_id = await self._gw.send_otp(mobile)
         ctx = ctx.evolve(
@@ -1037,7 +1333,8 @@ class HospitalFSM:
             if purpose == OtpPurpose.VERIFY_EXISTING
             else "A verification code was sent by SMS to the mobile number they gave."
         )
-        return self._result(ctx, f"{prefix} {note}".strip())
+        sent = "otp_sent_file" if purpose == OtpPurpose.VERIFY_EXISTING else "otp_sent_new"
+        return self._result(ctx, f"{prefix} {note}".strip(), lead=None if prefix else sent)
 
     # ------------------------------------------------------------------- #
     # New patient: consent, details, OTP
@@ -1049,6 +1346,7 @@ class HospitalFSM:
                 ctx.evolve(pdpl_consent=False),
                 EscalationSignal.for_reason(EscalationReason.CONSENT_DECLINED, "caller declined PDPL consent"),
                 "No file can be created without consent.",
+                lead="why_consent",
             )
         logger.info("Session %s: PDPL consent given", ctx.session_id)
         return self._result(ctx.evolve(pdpl_consent=True, state=CallState.NEW_PATIENT_DETAILS, nlu_failures=0))
@@ -1086,14 +1384,15 @@ class HospitalFSM:
         self, ctx: CallContext, mobile: Optional[str], transcript: str, mixed: bool
     ) -> Optional[str]:
         """The mobile digits the caller said this turn. At the mobile step the
-        transcript wins over the model's value, which may add, drop or fix digits.
+        transcript (one caller turn per line) wins over the model's value, which may
+        add, drop or fix digits.
         No transcript (keypad, tests) or other fields in the same call -> the
         model's value. A turn with no spoken digits has no new number."""
         if not transcript or mixed or not self._expects_mobile(ctx):
             return mobile or None
-        return extract_spoken_digits(transcript) or None
+        return newest_number(transcript.splitlines()) or None
 
-    async def _mobile_retry(self, ctx: CallContext, reason: str) -> TurnResult:
+    async def _mobile_retry(self, ctx: CallContext, reason: str, lead: str) -> TurnResult:
         """A failed mobile try (invalid, or "no" at the read-back). 1st -> ask
         again; 2nd -> offer the keypad; 3rd -> reception, but only after the
         keypad was offered. Never counts as an unclear answer."""
@@ -1106,13 +1405,16 @@ class HospitalFSM:
                 EscalationSignal.for_reason(EscalationReason.MOBILE_VALIDATION_FAILED, f"{attempts} failed mobile tries"),
                 "The mobile number could not be taken. Say one short, neutral sentence that a "
                 "receptionist will help with it; do not blame the caller.",
+                lead="why_mobile",
             )
         if attempts >= LIMITS.max_mobile_attempts - 1 and not ctx.mobile_keypad_offered:
             ctx = ctx.evolve(mobile_keypad_offered=True)
             ask = "Then ask them, in one short sentence, to type the 10-digit mobile number on the phone keypad."
+            question = "type_mobile"
         else:
             ask = "Then ask them to say the mobile number again."
-        return self._result(ctx, f"{reason} {ask}")
+            question = "repeat_mobile"
+        return self._result(ctx, f"{reason} {ask}", lead=lead, ask=question)
 
     async def _submit_new_patient_details(
         self,
@@ -1139,6 +1441,7 @@ class HospitalFSM:
         awaiting_yes_no = self._awaiting_mobile_yes_no(ctx)
         details = dict(ctx.new_patient)
         notes: list[str] = []
+        leads: list[tuple[str, dict[str, Any]]] = []  # the same notes, as phrases
         problems: list[str] = []
         if full_name and full_name.strip():
             details["full_name"] = " ".join(full_name.split())
@@ -1146,6 +1449,7 @@ class HospitalFSM:
                 f"Read the name back to check it: {details['full_name']}. If the name sounds unusual, "
                 "ask them to spell it, then call this tool again with the corrected name."
             )
+            leads.append(("name_noted", {"name": details["full_name"]}))
         if date_of_birth:
             dob = parse_dob(date_of_birth)
             if dob:
@@ -1154,11 +1458,13 @@ class HospitalFSM:
                     f"Read the date of birth back in words, exactly like this: "
                     f"'{speak_dob(dob.isoformat(), _lang(ctx))}'. Never say it as numbers."
                 )
+                leads.append(("dob_noted", {"dob": speak_dob(dob.isoformat(), _lang(ctx))}))
             else:
                 problems.append("the date of birth was not a valid date")
         ctx = ctx.evolve(new_patient=details)
         if problems:
-            return await self._nlu_failure(ctx, "Please re-check: " + "; ".join(problems) + ".")
+            return await self._nlu_failure(
+                ctx, "Please re-check: " + "; ".join(problems) + ".", lead="date_not_caught")
 
         # Mobile: the code checks the digits and the read-back answer; the model
         # only relays them. mobile_confirmed is set only by a yes to a read-back.
@@ -1176,10 +1482,12 @@ class HospitalFSM:
                         f"That mobile number is not valid (heard {len(heard_mobile)} digits: "
                         f"{_group_digits(heard_mobile)}). Tell the caller in one short line: a Saudi "
                         "mobile is 10 digits starting with 05.",
+                        lead="mobile_invalid",
                     )
                 if awaiting_yes_no and ctx.mobile_attempts + 1 >= LIMITS.max_mobile_attempts - 1:
                     # The second failed number: stop reading back; keypad next, then reception.
-                    return await self._mobile_retry(ctx, "The mobile number could not be confirmed by voice.")
+                    return await self._mobile_retry(
+                        ctx, "The mobile number could not be confirmed by voice.", lead="mobile_not_confirmed")
                 if awaiting_yes_no:
                     ctx = ctx.evolve(mobile_attempts=ctx.mobile_attempts + 1)
                 # A new number must be read back before any SMS is sent.
@@ -1195,6 +1503,7 @@ class HospitalFSM:
                 heard_mobile = None  # same number repeated: treat the turn as the read-back answer
         elif mobile and transcript and self._expects_mobile(ctx) and not awaiting_yes_no:
             notes.append("No mobile digits were heard. Ask for the mobile number again.")
+            leads.append(("not_caught", {}))
         if awaiting_yes_no and not heard_mobile:
             answer = spoken_yes_no(transcript)
             if answer is None:
@@ -1205,7 +1514,8 @@ class HospitalFSM:
             elif answer is False:
                 details.pop("mobile", None)
                 return await self._mobile_retry(
-                    ctx.evolve(new_patient=details), "The caller says the number is wrong. Apologise briefly."
+                    ctx.evolve(new_patient=details), "The caller says the number is wrong. Apologise briefly.",
+                    lead="mobile_wrong",
                 )
 
         if id_number:
@@ -1218,12 +1528,17 @@ class HospitalFSM:
             ctx = ctx.evolve(patient_found=False)
             logger.info("Session %s: no file for new patient id=%s", ctx.session_id, mask_id(check.id_number))
             notes.append("Thank them for the ID.")
+            leads.append(("thanks", {}))
 
         ctx = ctx.evolve(nlu_failures=0)
         note = " ".join(notes)
         if self._next_new_patient_field(ctx) is None:
             return await self._start_otp(ctx, details["mobile"], OtpPurpose.REGISTER_NEW, note)
-        return self._result(ctx, note)
+        if len(leads) > 1:
+            return self._result(ctx, note)  # several details at once: the LLM words the read-back
+        # The mobile read-back needs no lead: it is the step's question.
+        lead, values = leads[0] if leads else ("", {})
+        return self._result(ctx, note, lead=lead, **values)
 
     async def _new_patient_has_file(self, ctx: CallContext, lookup: dict[str, Any]) -> TurnResult:
         """The 'new' patient's ID already has a file: use it, never open a second one.
@@ -1243,10 +1558,12 @@ class HospitalFSM:
     async def _verify_otp_code(self, ctx: CallContext, code: str = "", **_: Any) -> TurnResult:
         digits = normalize_digits(code)
         if len(digits) != LIMITS.otp_length:
-            return await self._nlu_failure(ctx, f"The code has {LIMITS.otp_length} digits. Ask them to repeat it.")
+            return await self._nlu_failure(ctx, f"The code has {LIMITS.otp_length} digits. Ask them to repeat it.",
+                                           lead="otp_length", length=LIMITS.otp_length)
         if not ctx.otp_challenge_id:
             return await self._handoff(
-                ctx, EscalationSignal.for_reason(EscalationReason.OTP_FAILED, "no active OTP challenge")
+                ctx, EscalationSignal.for_reason(EscalationReason.OTP_FAILED, "no active OTP challenge"),
+                lead="why_otp",
             )
 
         if not await self._gw.verify_otp(ctx.otp_challenge_id, digits):
@@ -1258,8 +1575,10 @@ class HospitalFSM:
                     ctx,
                     EscalationSignal.for_reason(EscalationReason.OTP_FAILED, f"{attempts} wrong codes", "high"),
                     "The code could not be verified.",
+                    lead="why_otp",
                 )
-            return self._result(ctx, "That code is not correct. Ask them to check the SMS and try again.")
+            return self._result(ctx, "That code is not correct. Ask them to check the SMS and try again.",
+                                lead="otp_wrong")
 
         ctx = ctx.evolve(otp_challenge_id=None, nlu_failures=0)
         if ctx.otp_purpose == OtpPurpose.REGISTER_NEW:
@@ -1281,6 +1600,7 @@ class HospitalFSM:
                     ),
                     "The registration could not be completed. Say one short, neutral sentence that a "
                     "receptionist will help with it; do not say that this ID is already registered.",
+                    lead="why_registration",
                 )
             ctx = ctx.evolve(
                 patient_found=True,
@@ -1305,16 +1625,19 @@ class HospitalFSM:
                 ctx = ctx.evolve(departments=tuple(await self._gw.list_departments()))
             return self._result(ctx.evolve(state=CallState.NARROW_CLINICAL_NEED), verified)
         if ctx.intent in (CallIntent.RESCHEDULE, CallIntent.CANCEL):
-            return await self._enter_upcoming(ctx, verified)
+            if prefix:
+                return await self._enter_upcoming(ctx, verified)
+            name = self._caller_first_name(ctx)
+            return await self._enter_upcoming(ctx, verified, lead="thanks_name" if name else "thanks", name=name)
         return self._result(ctx.evolve(state=CallState.CLOSING), f"{verified} Ask what they need.")
 
-    @staticmethod
-    def _verified_note(ctx: CallContext) -> str:
+    @classmethod
+    def _verified_note(cls, ctx: CallContext) -> str:
         """Tell the model to greet the verified caller by first name, once."""
-        first_name = (ctx.patient_name or "").split()[0] if (ctx.patient_name or "").strip() else ""
+        first_name = cls._first_name(ctx)
         if not first_name:
             return "Identity verified. Thank the caller briefly."
-        return (f"Identity verified. Thank the caller by first name ({first_name.title()}) once, "
+        return (f"Identity verified. Thank the caller by first name ({first_name}) once, "
                 "warmly (e.g. 'Thank you, Ahmed.'), then continue.")
 
     # ------------------------------------------------------------------- #
@@ -1419,8 +1742,10 @@ class HospitalFSM:
             exclude_slot_ids=ctx.rejected_slot_ids,
         )
 
-    async def _fetch_slots(self, ctx: CallContext, note: str = "") -> TurnResult:
+    async def _fetch_slots(self, ctx: CallContext, note: str = "", lead: Optional[str] = None) -> TurnResult:
         slots = await self._search_slots(ctx)
+        if not slots:
+            lead = None  # the search is widened below: the LLM explains how
         if not slots and ctx.asked_doctor_ids:
             note = (f"{note} {ctx.asked_doctor} has no other open times that fit. Say so, then offer "
                     "these times with other doctors in the same clinic.").strip()
@@ -1440,9 +1765,10 @@ class HospitalFSM:
                 ctx,
                 EscalationSignal.for_reason(EscalationReason.NO_SLOTS, "no open slots in search window"),
                 "There are no open slots in the next two weeks.",
+                lead="why_no_slots",
             )
         ctx = ctx.evolve(state=CallState.FETCH_SLOTS, offered_slots=tuple(slots), selected_slot=None, hold_id=None)
-        return self._result(ctx, note)
+        return self._result(ctx, note, lead=lead)
 
     async def _request_other_slots(
         self, ctx: CallContext, preferred_date: Optional[str] = None, time_of_day: Optional[str] = None,
@@ -1450,7 +1776,7 @@ class HospitalFSM:
     ) -> TurnResult:
         if doctor_name and ctx.intent == CallIntent.RESCHEDULE:
             return self._result(ctx, "An appointment can only be moved with the same doctor. Say so, and offer "
-                                     "these options or ask for another day.")
+                                     "these options or ask for another day.", lead="same_doctor_only")
         previous = ctx
         if doctor_name:
             ctx = await self._apply_asked_doctor(ctx, doctor_name)
@@ -1468,8 +1794,9 @@ class HospitalFSM:
         )
         slots = await self._search_slots(ctx)
         if not slots:
-            return self._result(previous, "No other slots match that preference. Offer the same options again.")
-        return self._result(ctx.evolve(offered_slots=tuple(slots)), "New options found.")
+            return self._result(previous, "No other slots match that preference. Offer the same options again.",
+                                lead="no_other_slots")
+        return self._result(ctx.evolve(offered_slots=tuple(slots)), "New options found.", lead="")
 
     async def _select_slot(self, ctx: CallContext, option: Any = None, **_: Any) -> TurnResult:
         slot = _parse_option(option, ctx.offered_slots, "slot_id")
@@ -1491,7 +1818,8 @@ class HospitalFSM:
             logger.info("Session %s: slot conflict on hold (%s)", ctx.session_id, exc.code)
             ctx = ctx.evolve(rejected_slot_ids=ctx.rejected_slot_ids | {slot["slot_id"]})
             return await self._fetch_slots(
-                ctx, "Sorry, that slot was just taken. Apologise and offer the next available options."
+                ctx, "Sorry, that slot was just taken. Apologise and offer the next available options.",
+                lead="slot_taken",
             )
 
         ctx = ctx.evolve(selected_slot=slot, hold_id=hold["hold_id"], nlu_failures=0)
@@ -1521,24 +1849,26 @@ class HospitalFSM:
             return await self._confirm_cancel(ctx, confirmed)
         # CLOSING: "anything else?"
         if confirmed:
-            return self._result(ctx, "Ask what else they need: book, reschedule or cancel.")
+            return self._result(ctx, "Ask what else they need: book, reschedule or cancel.",
+                                lead="of_course", ask="ask_intent")
         ctx = await self.cleanup_holds(ctx)
         return self._result(ctx.evolve(state=CallState.END_CALL))
 
-    async def _decline_hold(self, ctx: CallContext, note: str) -> TurnResult:
+    async def _decline_hold(self, ctx: CallContext, note: str, lead: str) -> TurnResult:
         rejected = ctx.rejected_slot_ids | ({ctx.selected_slot["slot_id"]} if ctx.selected_slot else set())
         ctx = await self.cleanup_holds(ctx)
-        return await self._fetch_slots(ctx.evolve(rejected_slot_ids=rejected), note)
+        return await self._fetch_slots(ctx.evolve(rejected_slot_ids=rejected), note, lead)
 
     async def _confirm_booking(self, ctx: CallContext, confirmed: bool) -> TurnResult:
         if not confirmed:
-            return await self._decline_hold(ctx, "No problem. Offer these other options.")
+            return await self._decline_hold(ctx, "No problem. Offer these other options.", lead="no_problem")
         try:
             booking = await self._gw.commit_booking(
                 {"hold_id": ctx.hold_id, "idempotency_key": f"book-{ctx.session_id}-{ctx.hold_id}"}
             )
         except SlotUnavailableError:
-            return await self._decline_hold(ctx, "The hold expired before confirmation. Apologise and offer new options.")
+            return await self._decline_hold(ctx, "The hold expired before confirmation. Apologise and offer new options.",
+                                            lead="hold_expired")
 
         slot = ctx.selected_slot or {}
         ctx = ctx.evolve(
@@ -1551,13 +1881,16 @@ class HospitalFSM:
         return await self._after_commit(
             ctx.evolve(last_outcome="booked"), "The appointment is booked. Tell the caller.",
             self._message("booking_confirmed", booking["appointment_id"], slot, booking.get("reference")),
+            lead="booked",
         )
 
     # ------------------------------------------------------------------- #
     # Reschedule / cancel
     # ------------------------------------------------------------------- #
 
-    async def _enter_upcoming(self, ctx: CallContext, note: str = "") -> TurnResult:
+    async def _enter_upcoming(
+        self, ctx: CallContext, note: str = "", lead: Optional[str] = None, **values: Any
+    ) -> TurnResult:
         appointments = tuple(await self._gw.get_upcoming_appointments(ctx.patient_id or ctx.mrn or ""))
         ctx = ctx.evolve(upcoming=appointments, state=CallState.FETCH_UPCOMING_APPOINTMENTS)
         if not appointments:
@@ -1566,8 +1899,8 @@ class HospitalFSM:
                 f"{note} There are no upcoming appointments on this file. Tell the caller and offer to book one.",
             )
         if len(appointments) == 1:
-            return await self._apply_target(ctx, appointments[0], note)
-        return self._result(ctx, note)
+            return await self._apply_target(ctx, appointments[0], note, lead, **values)
+        return self._result(ctx, note, lead=lead, **values)
 
     async def _select_upcoming_appointment(self, ctx: CallContext, option: Any = None, **_: Any) -> TurnResult:
         appt = _parse_option(option, ctx.upcoming, "appointment_id")
@@ -1578,7 +1911,9 @@ class HospitalFSM:
     def within_cutoff(self, start_iso: str) -> bool:
         return parse_local(start_iso) - self._now() <= timedelta(hours=LIMITS.modification_cutoff_hours)
 
-    async def _apply_target(self, ctx: CallContext, appt: dict[str, Any], note: str = "") -> TurnResult:
+    async def _apply_target(
+        self, ctx: CallContext, appt: dict[str, Any], note: str = "", lead: Optional[str] = None, **values: Any
+    ) -> TurnResult:
         ctx = ctx.evolve(target_appointment=appt)
         if self.within_cutoff(appt["start_time"]):
             logger.info("Session %s: appointment within 24h cutoff; handing off", ctx.session_id)
@@ -1587,11 +1922,14 @@ class HospitalFSM:
                 EscalationSignal.for_reason(EscalationReason.CUTOFF_WINDOW, "change requested within 24h"),
                 "Per hospital policy, appointments cannot be changed or cancelled by phone within 24 hours "
                 "of the visit. Explain this policy before the transfer.",
+                lead="why_cutoff",
             )
         if ctx.intent == CallIntent.RESCHEDULE:
-            return self._result(ctx.evolve(state=CallState.GATHER_RESCHEDULE_PREFERENCE), note)
+            return self._result(ctx.evolve(state=CallState.GATHER_RESCHEDULE_PREFERENCE), note,
+                                lead=lead, **values)
         return self._result(ctx.evolve(state=CallState.CAPTURE_CANCELLATION_REASON),
-                            f"{note} Appointment found: {self._appointment_line(ctx, appt)}.".strip())
+                            f"{note} Appointment found: {self._appointment_line(ctx, appt)}.".strip(),
+                            lead=None if note and lead is None else lead or "", **values)
 
     @staticmethod
     def _clean_date(value: Optional[str]) -> Optional[str]:
@@ -1626,12 +1964,14 @@ class HospitalFSM:
 
     async def _confirm_reschedule(self, ctx: CallContext, confirmed: bool) -> TurnResult:
         if not confirmed:
-            return await self._decline_hold(ctx, "No problem, the current appointment is unchanged. Offer other options.")
+            return await self._decline_hold(ctx, "No problem, the current appointment is unchanged. Offer other options.",
+                                            lead="no_problem_unchanged")
         old_id = (ctx.target_appointment or {}).get("appointment_id")
         try:
             result = await self._gw.reschedule_appointment(old_id, ctx.hold_id, ctx.patient_id or ctx.mrn or "")
         except SlotUnavailableError:
-            return await self._decline_hold(ctx, "The hold expired before confirmation. The old appointment is unchanged. Offer new options.")
+            return await self._decline_hold(ctx, "The hold expired before confirmation. The old appointment is unchanged. Offer new options.",
+                                            lead="hold_expired_unchanged")
 
         slot = ctx.selected_slot or {}
         ctx = ctx.evolve(
@@ -1644,6 +1984,7 @@ class HospitalFSM:
         return await self._after_commit(
             ctx.evolve(last_outcome="rescheduled"), "The appointment has been moved. Tell the caller.",
             self._message("appointment_rescheduled", result["appointment_id"], slot, result.get("reference")),
+            lead="moved",
         )
 
     async def _provide_cancellation_reason(
@@ -1651,13 +1992,14 @@ class HospitalFSM:
     ) -> TurnResult:
         if wants_reschedule_instead:
             return self._result(ctx.evolve(intent=CallIntent.RESCHEDULE, state=CallState.GATHER_RESCHEDULE_PREFERENCE,
-                                           nlu_failures=0))
+                                           nlu_failures=0), ask="ask_new_time")
         clean_reason = (reason or "").strip()[:200] or "patient_requested"
         return self._result(ctx.evolve(cancellation_reason=clean_reason, state=CallState.CONFIRM_CANCEL, nlu_failures=0))
 
     async def _confirm_cancel(self, ctx: CallContext, confirmed: bool) -> TurnResult:
         if not confirmed:
-            return self._result(ctx.evolve(state=CallState.CLOSING), "The appointment is kept as it is.")
+            return self._result(ctx.evolve(state=CallState.CLOSING), "The appointment is kept as it is.",
+                                lead="kept")
         appt = ctx.target_appointment or {}
         result = await self._gw.cancel_appointment(
             appt.get("appointment_id"),
@@ -1669,6 +2011,7 @@ class HospitalFSM:
                 ctx,
                 EscalationSignal.his_api_unavailable("cancel not applied"),
                 "The cancellation could not be completed.",
+                lead="why_cancel_failed",
             )
         ctx = ctx.evolve(state=CallState.CANCEL_COMMITTED)
         logger.info("Session %s: cancellation committed (%s)", ctx.session_id, appt.get("appointment_id"))
@@ -1676,6 +2019,7 @@ class HospitalFSM:
         return await self._send_and_close(
             ctx.evolve(last_outcome="cancelled"), "The appointment is cancelled. Tell the caller.",
             self._message("appointment_cancelled", appt.get("appointment_id"), appt, None),
+            lead="cancelled",
         )
 
     # ------------------------------------------------------------------- #
@@ -1689,31 +2033,36 @@ class HospitalFSM:
             "doctor_name": slot.get("doctor_name"), "start_time": slot.get("start_time"),
         }
 
-    async def _after_commit(self, ctx: CallContext, note: str, message: dict[str, Any]) -> TurnResult:
+    async def _after_commit(self, ctx: CallContext, note: str, message: dict[str, Any], lead: str) -> TurnResult:
         """After a booking or a move: ask once per call for permission to use WhatsApp."""
         if self._whatsapp_enabled and ctx.mobile_on_file and ctx.whatsapp_consent is None:
-            return self._result(ctx.evolve(state=CallState.WHATSAPP_CONSENT, pending_message=message), note)
-        return await self._send_and_close(ctx, note, message)
+            return self._result(ctx.evolve(state=CallState.WHATSAPP_CONSENT, pending_message=message), note, lead=lead)
+        return await self._send_and_close(ctx, note, message, lead)
 
-    async def _submit_whatsapp_consent(self, ctx: CallContext, agreed: Optional[bool] = None, **_: Any) -> TurnResult:
-        if agreed is None:
-            return await self._nlu_failure(ctx, "Answer not understood. Ask again: may we send it by WhatsApp, yes or no?")
+    async def _submit_whatsapp_consent(
+        self, ctx: CallContext, agreed: Optional[bool] = None, transcript: str = "", **_: Any
+    ) -> TurnResult:
+        # "No. Okay. Send it." is not a clear answer, whatever the model made of it.
+        if agreed is None or says_both_yes_and_no(transcript):
+            return await self._nlu_failure(
+                ctx, "Answer not understood. Ask again: may we send it by WhatsApp, yes or no?", lead="yes_or_no")
         logger.info("Session %s: WhatsApp consent=%s", ctx.session_id, bool(agreed))
         message = ctx.pending_message or {}
         ctx = ctx.evolve(whatsapp_consent=bool(agreed), pending_message=None, nlu_failures=0)
-        return await self._send_and_close(ctx, "", message)
+        return await self._send_and_close(ctx, "", message, lead="" if agreed else "no_problem")
 
-    async def _send_and_close(self, ctx: CallContext, note: str, message: dict[str, Any]) -> TurnResult:
+    async def _send_and_close(self, ctx: CallContext, note: str, message: dict[str, Any], lead: str) -> TurnResult:
         language = (ctx.language or Language.ENGLISH).value
-        sent_by = None
+        sent_by, sent_lead = None, ""
         # Also called after a "no", so that the gateway stores it and sends no reminder.
         if self._whatsapp_enabled and ctx.mobile_on_file and await self._gw.send_whatsapp_notification(
             message["event"], message, ctx.patient_profile, consent=ctx.whatsapp_consent, language=language,
         ):
-            sent_by = "A WhatsApp message"
+            sent_by, sent_lead = "A WhatsApp message", "sent_whatsapp"
         elif await self._gw.send_sms_notification(ctx.mobile_on_file or "", message["event"], {
             "doctor": message.get("doctor_name"), "when": speak_time(message.get("start_time") or "", _lang(ctx)),
             "reference": message.get("reference"), "language": language,
         }):
-            sent_by = "An SMS"
-        return self._result(ctx.evolve(state=CallState.CLOSING), f"{note} {self._sent_note(sent_by)}".strip())
+            sent_by, sent_lead = "An SMS", "sent_sms"
+        return self._result(ctx.evolve(state=CallState.CLOSING), f"{note} {self._sent_note(sent_by)}".strip(),
+                            lead=(lead, sent_lead))

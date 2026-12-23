@@ -1061,3 +1061,164 @@ async def test_whatsapp_switched_off_never_asks():
     fsm, gw, _ = build()
     r = await book_first_slot(fsm, await verified(fsm))
     assert r.ctx.state == CallState.CLOSING and gw.whatsapp == []
+
+
+async def test_mixed_whatsapp_answer_is_asked_again_not_saved():
+    fsm, gw, _ = build(whatsapp=True)
+    r = await book_first_slot(fsm, await verified(fsm))
+    r = await fsm.handle_turn(r.ctx, "submit_whatsapp_consent", agreed=False, transcript="No. Okay. Send it.")
+    assert r.ctx.state == CallState.WHATSAPP_CONSENT and gw.whatsapp == [] and gw.sms == []
+    assert r.speech.startswith("Sorry, I want to be sure. Please say yes or no.") and "WhatsApp?" in r.speech
+
+
+# --------------------------------------------------------------- fixed lines (TurnResult.speech)
+
+async def _turns(fsm, language, *steps):
+    """Run the steps from the start of a call; the last result."""
+    ctx, r = new_call_context("s1"), None
+    for action, args in (("select_language_and_intent", {"language": language, "intent": "book"}), *steps):
+        r = await fsm.handle_turn(ctx, action, **args)
+        ctx = r.ctx
+    return r
+
+
+BOOK_EXISTING = (
+    ("submit_patient_status", {"for_self": True, "visited_before": True}),
+    ("submit_identifier", {"id_number": NID}),
+    ("verify_dob", {"date_of_birth": "1990-04-12"}),
+    ("select_clinical_need", {"specialty_id": "10"}),
+    ("select_slot", {"option": 1}),
+)
+
+
+async def test_booking_read_back_says_every_detail_and_the_payment():
+    fsm, _, _ = build(full_name="AHMED ALI")
+    r = await _turns(fsm, "en", *BOOK_EXISTING)
+    assert r.ctx.state == CallState.CONFIRM_BOOKING
+    assert r.speech == (
+        "Let me confirm. The appointment is for Ahmed Ali, with Dr. Sami in the Cardiology clinic, on Monday, "
+        "7 December at 11 AM. You'll pay for the visit yourself, at the hospital. Shall I book it?"
+    )
+    r = await fsm.handle_turn(r.ctx, "confirm_action", confirmed=True)
+    assert r.speech == ("Your appointment is booked. I've sent you the details by SMS. "
+                        "Is there anything else I can help you with today?")
+    r = await fsm.handle_turn(r.ctx, "confirm_action", confirmed=False)
+    assert r.ctx.state == CallState.END_CALL and r.speech == "Thank you for calling, Ahmed. Take care. Goodbye!"
+
+
+async def test_a_message_that_was_not_sent_is_not_in_the_line():
+    fsm, gw, _ = build()
+    gw.sms_works = False
+    r = await _turns(fsm, "en", *BOOK_EXISTING, ("confirm_action", {"confirmed": True}))
+    assert r.speech == "Your appointment is booked. Is there anything else I can help you with today?"
+
+
+async def test_insurance_that_does_not_cover_the_clinic_is_said_before_booking():
+    fsm, gw, _ = build()
+    gw.coverage, gw.site_eligibility = {"inforce": True}, "not_eligible"
+    r = await _turns(fsm, "en", *BOOK_EXISTING)
+    assert "Your insurance does not cover this clinic" in r.speech
+
+
+async def test_arabic_line_with_an_english_name_is_left_to_the_llm():
+    fsm, _, _ = build()
+    r = await _turns(fsm, "ar", *BOOK_EXISTING[:2])
+    assert r.speech == "ممكن تعطيني تاريخ ميلادك؟"
+    r = await _turns(fsm, "ar", *BOOK_EXISTING)
+    assert r.ctx.state == CallState.CONFIRM_BOOKING and r.speech is None and "Dr. Sami" in r.say
+    r = await fsm.handle_turn(r.ctx, "confirm_action", confirmed=True)
+    assert r.speech.startswith("تم حجز موعدك.")
+
+
+async def test_steps_that_need_judgement_have_no_fixed_line():
+    fsm, _, _ = build()
+    r = await _turns(fsm, "en", *BOOK_EXISTING[:3])
+    assert r.ctx.state == CallState.NARROW_CLINICAL_NEED and r.speech is None
+    r = await fsm.handle_turn(r.ctx, "select_clinical_need", specialty_id="10", doctor_name="Zubaida")
+    assert "No doctor called" in r.say and r.speech is None
+    r = await fsm.handle_turn(r.ctx, "verify_dob", date_of_birth="1990-04-12")
+    assert not r.accepted and r.speech is None
+
+
+async def test_someone_elses_file_never_names_the_caller():
+    fsm, _, _ = build()
+    r = await _turns(fsm, "en", ("submit_patient_status", {"for_self": False}))
+    assert r.speech == "Has the patient visited us before?"
+    r = await fsm.handle_turn(r.ctx, "submit_patient_status", visited_before=True)
+    for action, args in (*BOOK_EXISTING[1:], ("confirm_action", {"confirmed": True}),
+                         ("confirm_action", {"confirmed": False})):
+        r = await fsm.handle_turn(r.ctx, action, **args)
+    assert r.speech == "Thank you for calling. Take care. Goodbye!"
+
+
+async def test_emergency_line_is_in_both_languages_until_one_is_chosen():
+    fsm, _, _ = build()
+    r = await fsm.check_transcript(new_call_context("s1"), "I have chest pain")
+    assert "9 9 7" in r.speech and "medical emergency" in r.speech and "طوارئ" in r.speech
+    r = await fsm.check_transcript((await _turns(fsm, "en")).ctx, "I have chest pain")
+    assert "9 9 7" in r.speech and "طوارئ" not in r.speech
+
+
+@pytest.mark.parametrize("language", ["en", "ar"])
+async def test_new_patient_read_backs(language):
+    fsm, _, _ = build()
+    r = await _turns(
+        fsm, language, ("submit_patient_status", {"for_self": True, "visited_before": False}),
+        ("submit_pdpl_consent", {"consented": True}), ("submit_new_patient_details", {"full_name": "John Doe"}))
+    assert (r.speech is None) == (language == "ar")
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", date_of_birth="1984-01-01")
+    assert ("nineteen eighty-four" if language == "en" else "1984") in r.speech
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", id_number=make_valid_id("2"))
+    r = await fsm.handle_turn(r.ctx, "submit_new_patient_details", mobile="0501112222")
+    assert "0 5 0, 1 1 1, 2 2 2 2" in r.speech and r.speech.endswith(("?", "؟"))
+
+
+# --------------------------------------------------------------- answers read in code
+
+async def _read(fsm, ctx, *turns, heard=True):
+    answer = fsm.read_answer(ctx, turns, question_heard=heard)
+    return answer and (answer.action, answer.args, answer.complete)
+
+
+async def test_id_is_read_in_code():
+    fsm, _, _ = build()
+    ctx = await start(fsm)
+    spoken = " ".join(NID)
+    done = ("submit_identifier", {"id_number": NID}, True)
+    assert await _read(fsm, ctx, f"My gamma number is {spoken}.", heard=False) == done
+    assert await _read(fsm, ctx, spoken[:9], spoken[9:]) == done
+    assert await _read(fsm, ctx, "1 2 3, 4 5") == ("submit_identifier", {"id_number": "12345"}, False)
+    for text in ("double " + spoken, spoken + " 7", "1 2", "I was there 105 days ago", f"Is it {spoken}?", "yes"):
+        assert await _read(fsm, ctx, text) is None, text
+
+
+async def test_mobile_read_back_answer_is_read_in_code():
+    fsm, _, _ = build()
+    ctx = await _at_mobile(fsm)
+    assert await _read(fsm, ctx, "4 3", "0 5 0 1 1 1 2 2 2 2") == (
+        "submit_new_patient_details", {"mobile": "0501112222"}, True)
+    ctx = (await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="0501112222")).ctx
+    assert await _read(fsm, ctx, "Yes, correct.") == ("submit_new_patient_details", {"mobile_confirmed": True}, True)
+    assert await _read(fsm, ctx, "No.") == ("submit_new_patient_details", {"mobile_confirmed": False}, True)
+    assert await _read(fsm, ctx, "No, I will repeat it") is None
+
+
+async def test_late_part_of_a_failed_mobile_try_is_not_joined_to_the_next_one():
+    fsm, _, _ = build()
+    ctx = await _at_mobile(fsm)
+    r = await fsm.handle_turn(ctx, "submit_new_patient_details", mobile="640501112222",
+                              transcript="3 6 4\n0 5 0 1 1 1 2 2 2 2")
+    assert r.ctx.new_patient["mobile"] == "0501112222"
+
+
+async def test_yes_or_no_needs_a_clear_answer_to_a_question_that_was_heard():
+    fsm, _, _ = build()
+    ctx = (await _turns(fsm, "en", *BOOK_EXISTING)).ctx
+    assert await _read(fsm, ctx, "Yes, please book it.") == ("confirm_action", {"confirmed": True}, True)
+    assert await _read(fsm, ctx, "No.") == ("confirm_action", {"confirmed": False}, True)
+    assert await _read(fsm, ctx, "Yes", heard=False) is None
+    assert await _read(fsm, ctx, "Yes, but on Tuesday") is None
+    ctx = (await fsm.handle_turn(ctx, "confirm_action", confirmed=True)).ctx
+    assert ctx.state == CallState.CLOSING
+    assert await _read(fsm, ctx, "No, thank you.") == ("confirm_action", {"confirmed": False}, True)
+    assert await _read(fsm, ctx, "Yes") is None, "the LLM must hear what else they want"
