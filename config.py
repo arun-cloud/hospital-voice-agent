@@ -5,7 +5,7 @@ Central configuration for the Hospital Voice AI Agent.
 
 Contains:
   - Language / intent / escalation enums
-  - Bilingual system prompts (EN / AR-SA)
+  - System prompts (EN / AR-SA / ML / TA)
   - STT keyterm lists for Deepgram Nova-3 (healthcare + Arabic)
   - Silero VAD configuration
   - C# HIS Gateway environment configuration
@@ -49,6 +49,8 @@ def _optional_env(key: str, default: str) -> str:
 class Language(str, Enum):
     ENGLISH = "en"
     ARABIC = "ar-SA"
+    MALAYALAM = "ml"
+    TAMIL = "ta"
 
 
 class CallIntent(str, Enum):
@@ -121,7 +123,7 @@ class EscalationReason(str, Enum):
 
 
 # --------------------------------------------------------------------------- #
-# System prompts (bilingual)
+# System prompts
 # --------------------------------------------------------------------------- #
 
 SYSTEM_PROMPT_EN = """You are the automated appointment assistant for {hospital_name}.
@@ -166,9 +168,25 @@ SYSTEM_PROMPT_AR = """أنتِ المساعدة الآلية لحجز الموا
 6. اجعلي الأدوار قصيرة، سؤال واحد في كل مرة، واذكري التواريخ باليوم والتاريخ والوقت.
 """
 
+
+def _english_prompt_for(language: str) -> str:
+    """The English prompt for a caller who speaks another language."""
+    return SYSTEM_PROMPT_EN.replace("Always reply in English.", (
+        f"Always reply in simple, polite, everyday spoken {language}, in {language} script. Examples in\n"
+        f"English or Arabic below show the meaning only: say them in {language}. Say names of people,\n"
+        "doctors and clinics exactly as given, in English letters. Pass names, reasons and symptoms to\n"
+        "tools in English letters and words, and dates and numbers in ASCII digits."
+    ))
+
+
+SYSTEM_PROMPT_ML = _english_prompt_for("Malayalam")
+SYSTEM_PROMPT_TA = _english_prompt_for("Tamil")
+
 SYSTEM_PROMPTS: dict[Language, str] = {
     Language.ENGLISH: SYSTEM_PROMPT_EN,
     Language.ARABIC: SYSTEM_PROMPT_AR,
+    Language.MALAYALAM: SYSTEM_PROMPT_ML,
+    Language.TAMIL: SYSTEM_PROMPT_TA,
 }
 
 # Fixed bilingual greeting, spoken verbatim (not LLM-generated) at call start.
@@ -182,12 +200,13 @@ The caller has just heard a short greeting in Arabic and English asking how you 
 There is no language menu: the language is whichever one the caller answers in.
 Call select_language_and_intent as soon as you know the language. If they also said what they
 want (book / reschedule / cancel an appointment), pass the intent too. If they spoke Arabic,
-the language is Arabic; if English, English. Reply in the caller's language.
+the language is Arabic; if English, English; if Malayalam, Malayalam; if Tamil, Tamil. If they only
+name a language ("Malayalam", "Tamil please"), that is their language. Reply in the caller's language.
 If the caller describes an emergency, call trigger_emergency_escalation.
 """
 
 # Per-state directives appended to the system prompt. They are written in
-# English for both languages (the business flow must not diverge); the
+# English for all languages (the business flow must not diverge); the
 # language-specific system prompt makes the model speak the caller's language.
 STATE_GUIDANCE: dict["CallState", str] = {
     CallState.GREETING: (
@@ -330,6 +349,18 @@ LANGUAGE_ALIASES: dict[str, Language] = {
     "ar-sa": Language.ARABIC,
     "عربي": Language.ARABIC,
     "العربية": Language.ARABIC,
+
+    # Malayalam
+    "malayalam": Language.MALAYALAM,
+    "ml": Language.MALAYALAM,
+    "ml-in": Language.MALAYALAM,
+    "മലയാളം": Language.MALAYALAM,
+
+    # Tamil
+    "tamil": Language.TAMIL,
+    "ta": Language.TAMIL,
+    "ta-in": Language.TAMIL,
+    "தமிழ்": Language.TAMIL,
 }
 
 EMERGENCY_KEYWORDS: dict[Language, list[str]] = {
@@ -348,6 +379,24 @@ EMERGENCY_KEYWORDS: dict[Language, list[str]] = {
         # Saudi dialect
         "ألم في صدري", "صدري يوجعني", "ما أقدر أتنفس", "ما اقدر اتنفس", "ضيق تنفس",
         "ضيق في التنفس", "جلطة", "نزيف", "مغمى عليه", "أغمي عليه",
+    ],
+    # Malayalam and Tamil: word starts, because the endings change with the sentence.
+    Language.MALAYALAM: [
+        "നെഞ്ചുവേദന", "നെഞ്ചു വേദന", "നെഞ്ച് വേദന", "നെഞ്ചിൽ വേദന", "നെഞ്ചിന് വേദന", "ശ്വാസതടസ", "ശ്വാസ തടസ",
+        "ശ്വാസം മുട്ട", "ശ്വാസംമുട്ട", "ശ്വാസം കിട്ട", "ശ്വാസം എടുക്കാൻ", "ശ്വാസമെടുക്കാൻ", "ശ്വസിക്കാൻ", "രക്തസ്രാവ",
+        "രക്തം വാർ", "ചോര വാർ", "ബോധം പോ", "ബോധം കെട്ട", "ബോധംകെട്ട", "ബോധമില്ല", "ബോധം ഇല്ല", "അബോധ",
+        "പക്ഷാഘാത", "സ്ട്രോക്ക്", "ഹൃദയാഘാത", "ഹാർട്ട് അറ്റാക്ക്", "അപസ്മാര", "കഠിനമായ വേദന", "കടുത്ത വേദന",
+        "സഹിക്കാൻ പറ്റാത്ത വേദന", "ഓവർഡോസ്", "വിഷം കഴിച്ച", "ആത്മഹത്യ", "മരിക്കാൻ തോന്ന", "കടുത്ത അലർജി",
+        "തൊണ്ടയിൽ കുടുങ്ങ",
+    ],
+    Language.TAMIL: [
+        "நெஞ்சு வலி", "நெஞ்சுவலி", "நெஞ்சில் வலி", "மார்பு வலி", "மார்புவலி", "மார்பில் வலி", "மூச்சு திணற",
+        "மூச்சுத் திணற", "மூச்சுத்திணற", "மூச்சு முட்ட", "மூச்சு வரல", "மூச்சு அடைக்க", "மூச்சு விட முடிய",
+        "மூச்சு விட கஷ்ட", "மூச்சு விட சிரம", "மூச்சுவிட", "சுவாசிக்க", "இரத்தப்போக்கு", "ரத்தப்போக்கு", "ரத்தப் போக்கு",
+        "ரத்தம் நிறைய", "மயங்கி விழு", "மயங்கிவிட்ட", "மயங்கி விட்ட", "மயக்கம் போட்ட", "சுயநினைவு", "நினைவு இல்ல",
+        "நினைவிழ", "பக்கவாத", "ஸ்ட்ரோக்", "மாரடைப்பு", "ஹார்ட் அட்டாக்", "வலிப்பு", "கடுமையான வலி",
+        "தாங்க முடியாத வலி", "ஓவர்டோஸ்", "விஷம் குடி", "தற்கொலை", "சாகணும்", "கடுமையான ஒவ்வாமை",
+        "கடுமையான அலர்ஜி", "தொண்டையில் சிக்க",
     ],
 }
 
@@ -380,6 +429,35 @@ STT_KEYTERMS_AR: list[str] = [
     "موعد", "إعادة جدولة", "إلغاء", "رقم الملف الطبي", "عيادات خارجية",
     "متابعة", "تحويلة", "تأمين", "الهوية الوطنية", "الإقامة",
 ]
+
+STT_KEYTERMS_ML: list[str] = [
+    "അപ്പോയിന്റ്മെന്റ്", "ഡോക്ടർ", "ക്ലിനിക്ക്", "ഇഖാമ", "നാഷണൽ ഐഡി", "ഇൻഷുറൻസ്", "മൊബൈൽ നമ്പർ",
+    "കാർഡിയോളജി", "ഡെർമറ്റോളജി", "ഗൈനക്കോളജി", "ഓർത്തോപീഡിക്സ്", "പീഡിയാട്രിക്സ്", "ഇ എൻ ടി",
+]
+
+STT_KEYTERMS_TA: list[str] = [
+    "அப்பாயிண்ட்மெண்ட்", "டாக்டர்", "கிளினிக்", "இக்காமா", "நேஷனல் ஐடி", "இன்சூரன்ஸ்", "மொபைல் நம்பர்",
+    "கார்டியாலஜி", "டெர்மட்டாலஜி", "கைனகாலஜி", "ஆர்த்தோபெடிக்ஸ்", "பீடியாட்ரிக்ஸ்", "இ என் டி",
+]
+
+# Said at the greeting by callers who name their language.
+STT_KEYTERMS_LANGUAGES: list[str] = ["Malayalam", "Tamil"]
+
+
+@dataclass(frozen=True)
+class STTLanguageConfig:
+    model: str
+    language: str
+    keyterms: list[str]
+
+
+# Speech-to-text once the caller's language is known: Deepgram, or Sarvam AI ("sarvam/...").
+STT_LANGUAGES: dict[Language, STTLanguageConfig] = {
+    Language.ENGLISH: STTLanguageConfig("nova-3-medical", "en", STT_KEYTERMS_EN),
+    Language.ARABIC: STTLanguageConfig("nova-3", "ar-SA", STT_KEYTERMS_AR),
+    Language.MALAYALAM: STTLanguageConfig("sarvam/saaras:v4", "ml-IN", STT_KEYTERMS_ML),
+    Language.TAMIL: STTLanguageConfig("sarvam/saaras:v4", "ta-IN", STT_KEYTERMS_TA),
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -439,6 +517,18 @@ TTS_VOICES: dict[Language, TTSVoiceConfig] = {
         voice_id=_optional_env("FISHAUDIO_VOICE_ID_AR_SA", "5814f46c02f5486d9c72b31bd82217ba"),
         language="ar",
         speed=1.0,
+    ),
+    # Malayalam and Tamil: Sarvam AI (needs SARVAM_API_KEY). Its newer bulbul:v4-flash has no
+    # Malayalam voice, so both use v3, where every voice speaks both languages.
+    Language.MALAYALAM: TTSVoiceConfig(
+        model="sarvam/bulbul:v3",
+        voice_id=_optional_env("SARVAM_VOICE_ML", "priya"),
+        language="ml-IN",
+    ),
+    Language.TAMIL: TTSVoiceConfig(
+        model="sarvam/bulbul:v3",
+        voice_id=_optional_env("SARVAM_VOICE_TA", "priya"),
+        language="ta-IN",
     ),
 }
 
@@ -541,13 +631,18 @@ PII_LOG_REDACT_FIELDS: tuple[str, ...] = (
 SLOT_SEARCH_FILLER: dict[Language, str] = {
     Language.ENGLISH: "One moment please, I'm checking the available times.",
     Language.ARABIC: "لحظة من فضلك، أشيّك لك على المواعيد المتاحة.",
+    Language.MALAYALAM: "ഒരു നിമിഷം, ഒഴിവുള്ള സമയങ്ങൾ നോക്കുകയാണ്.",
+    Language.TAMIL: "ஒரு நிமிடம், காலியான நேரங்களைப் பார்க்கிறேன்.",
 }
 
 # DTMF keypad: digit -> language at the greeting.
-DTMF_LANGUAGE: dict[str, Language] = {"1": Language.ARABIC, "2": Language.ENGLISH}
+DTMF_LANGUAGE: dict[str, Language] = {
+    "1": Language.ARABIC, "2": Language.ENGLISH, "3": Language.MALAYALAM, "4": Language.TAMIL,
+}
 
 # Deepgram language used before the caller picks one. "en" is the safe
 # default; set to "multi" only if your Deepgram plan's multilingual model
 # covers Arabic, so Arabic first-turn intents ("أبغى أحجز موعد") are heard.
-# "multi" lets the first answer be in Arabic or English (no language menu).
+# "multi" lets the first answer be in Arabic, English or Tamil (no language menu).
+# It does not cover Malayalam: those callers say "Malayalam" or press 3.
 GREETING_STT_LANGUAGE = _optional_env("GREETING_STT_LANGUAGE", "multi")

@@ -1,5 +1,6 @@
 from identifiers import (
     IdType, extract_id_digits, extract_spoken_digits, luhn_valid, mask_digits, mask_id, newest_number, normalize_digits,
+    normalize_script,
     normalize_saudi_mobile, parse_dob, validate_saudi_id,
 )
 from fakes import make_valid_id
@@ -81,3 +82,16 @@ def test_newest_number_ignores_leftovers_of_an_earlier_try():
     assert newest_number(["six four", "0 5 7 6 8 1 4 3 6 4"]) == "0576814364"
     assert newest_number(["5 5 5", "0 5 7 6 8", "1 4 3 6 4"]) == "0576814364"
     assert newest_number(["No.", "Sorry."]) == "" and newest_number([]) == ""
+
+
+def test_malayalam_and_tamil_digits_and_digit_words():
+    assert extract_spoken_digits("പൂജ്യം അഞ്ച് അഞ്ച്, ഒന്ന് രണ്ട് മൂന്ന്, നാല് ആറ് ഏഴ് എട്ട്") == "0551234678"
+    assert extract_spoken_digits("பூஜ்ஜியம் ஐந்து ஐந்து, ஒன்று இரண்டு மூன்று, நான்கு ஆறு ஏழு எட்டு") == "0551234678"
+    assert extract_spoken_digits("സീറോ ഫൈവ് നയൻ") == "059" and extract_spoken_digits("ஜீரோ ஃபைவ் நைன்") == "059"
+    assert normalize_digits("൦൫൯") == "059" and normalize_digits("௦௫௯") == "059"
+    # A digit word inside a longer word is not a digit.
+    assert extract_spoken_digits("ഒന്നുകൂടി") == "" and extract_spoken_digits("ஆறுதல்") == ""
+
+
+def test_malayalam_text_has_one_spelling():
+    assert normalize_script("ഞാന്\u200d") == "ഞാൻ"

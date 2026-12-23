@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Optional, Protocol
 
 from config import EMERGENCY_KEYWORDS, EscalationReason, Language
+from identifiers import normalize_script
 
 logger = logging.getLogger("escalation")
 
@@ -119,14 +120,14 @@ class EscalationEngine:
         self._transfer_sink = transfer_sink or SIPTransferStub()
 
     def contains_emergency_language(self, transcript: str, language: Optional[Language] = None) -> bool:
-        """Checks Arabic and English keywords regardless of the selected
-        language: callers code-switch, and before language selection the
+        """Checks the keywords of every language regardless of the selected
+        one: callers code-switch, and before language selection the
         language is not known yet."""
         if not transcript:
             return False
-        lowered = transcript.lower()
+        lowered = normalize_script(transcript).lower()
         return any(
-            kw.lower() in lowered
+            normalize_script(kw).lower() in lowered
             for keywords in EMERGENCY_KEYWORDS.values()
             for kw in keywords
         )

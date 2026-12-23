@@ -56,7 +56,7 @@ from livekit.agents import (
     llm,
     utils,
 )
-from livekit.plugins import deepgram, fishaudio, noise_cancellation, openai as lk_openai, silero
+from livekit.plugins import deepgram, fishaudio, noise_cancellation, openai as lk_openai, sarvam, silero
 
 from config import (
     BILINGUAL_GREETING,
@@ -69,11 +69,15 @@ from config import (
     SLOT_SEARCH_FILLER,
     STT_KEYTERMS_AR,
     STT_KEYTERMS_EN,
+    STT_KEYTERMS_LANGUAGES,
+    STT_LANGUAGES,
     SYSTEM_PROMPTS,
     TTS_VOICES,
     VAD_SETTINGS,
     CallState,
     Language,
+    STTLanguageConfig,
+    TTSVoiceConfig,
 )
 import demo_feed
 from escalation import EscalationEngine
@@ -226,16 +230,28 @@ class HospitalAgent(Agent):
             session = self.session
         except RuntimeError:  # not attached to a running session (tests)
             return
-        stt = session.stt
-        if isinstance(stt, deepgram.STT):
-            if language == Language.ARABIC:
-                stt.update_options(model="nova-3", language="ar-SA", keyterm=STT_KEYTERMS_AR)
-            else:
-                stt.update_options(model="nova-3-medical", language="en", keyterm=STT_KEYTERMS_EN)
-        tts = session.tts
-        if isinstance(tts, fishaudio.TTS):
-            tts.update_options(voice_id=TTS_VOICES[language].voice_id)
+        ears, voice = STT_LANGUAGES[language], TTS_VOICES[language]
+        if voice.model.startswith("sarvam/"):
+            self._use_sarvam(ears, voice)
+        else:
+            if isinstance(session.stt, deepgram.STT):
+                session.stt.update_options(model=ears.model, language=ears.language, keyterm=ears.keyterms)
+            if isinstance(session.tts, fishaudio.TTS):
+                session.tts.update_options(voice_id=voice.voice_id)
         logger.info("Session %s: language locked to %s", self.call.ctx.session_id, language.value)
+
+    def _use_sarvam(self, ears: STTLanguageConfig, voice: TTSVoiceConfig) -> None:
+        """Listen and speak with Sarvam AI instead of Deepgram and Fish Audio from now on."""
+        try:
+            stt = sarvam.STT(model=ears.model.split("/", 1)[1], language=ears.language, keyterms=ears.keyterms)
+            tts = sarvam.TTS(
+                model=voice.model.split("/", 1)[1], speaker=voice.voice_id,
+                target_language_code=voice.language, speech_sample_rate=24000)
+        except ValueError as exc:  # no API key, or a voice name Sarvam does not have
+            logger.error("Session %s: Sarvam AI cannot be used for %s: %s",
+                         self.call.ctx.session_id, voice.language, exc)
+            return
+        self.update_options(stt=stt, tts=tts)
 
     def _on_terminal(self, ctx: CallContext) -> None:
         logger.info("Session %s: terminal state %s", ctx.session_id, ctx.state.value)
@@ -333,7 +349,8 @@ class HospitalAgent(Agent):
         """Record the caller's language and, if they said it, what they want.
 
         Args:
-            language: "ar" for Arabic or "en" for English (the language the caller chose or is speaking).
+            language: "ar" for Arabic, "en" for English, "ml" for Malayalam or "ta" for Tamil (the
+                language the caller chose or is speaking).
             intent: "book", "reschedule" or "cancel" if the caller said what they want; otherwise omit.
             new_patient: true only if the caller already said this is their first visit; otherwise omit.
         """
@@ -602,7 +619,8 @@ async def entrypoint(job_ctx: JobContext) -> None:
     stt_engine = deepgram.STT(
         model="nova-3-medical" if GREETING_STT_LANGUAGE == "en" else "nova-3",
         language=GREETING_STT_LANGUAGE,
-        keyterm=STT_KEYTERMS_EN if GREETING_STT_LANGUAGE == "en" else STT_KEYTERMS_EN + STT_KEYTERMS_AR,
+        keyterm=STT_KEYTERMS_EN if GREETING_STT_LANGUAGE == "en" else [
+            *STT_KEYTERMS_LANGUAGES, *STT_KEYTERMS_EN, *STT_KEYTERMS_AR],
         interim_results=True,
     )
     llm_engine = lk_openai.LLM(model=LLM_SETTINGS.model, temperature=LLM_SETTINGS.temperature)

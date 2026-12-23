@@ -122,3 +122,45 @@ async def test_whatsapp_question_exposes_only_its_own_tool():
     assert "submit_whatsapp_consent" in tool_names(agent) and "confirm_action" not in tool_names(agent)
     await agent.submit_whatsapp_consent(None, agreed=True)
     assert agent.call.ctx.state == CallState.CLOSING
+
+
+class _Session:
+    """The parts of a live session that a language switch touches."""
+
+    def __init__(self):
+        from livekit.plugins import deepgram, fishaudio
+        self.stt = deepgram.STT(api_key="x")
+        self.tts = fishaudio.TTS(api_key="x", voice_id="start")
+
+
+@pytest.mark.parametrize("language,model,code", [("en", "nova-3-medical", "en"), ("ar", "nova-3", "ar-SA")])
+async def test_english_and_arabic_keep_deepgram_and_fish_audio(monkeypatch, language, model, code):
+    from livekit.agents import utils
+    session = _Session()
+    monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    await agent.select_language_and_intent(None, language=language, intent="book")
+    assert (session.stt._opts.model, str(session.stt._opts.language)) == (model, code)
+    assert session.tts._opts.voice_id != "start"
+    assert not utils.is_given(agent.stt) and not utils.is_given(agent.tts)
+
+
+@pytest.mark.parametrize("language,code", [("ml", "ml-IN"), ("ta", "ta-IN")])
+async def test_malayalam_and_tamil_use_sarvam(monkeypatch, language, code):
+    monkeypatch.setenv("SARVAM_API_KEY", "x")
+    session = _Session()
+    monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    await agent.select_language_and_intent(None, language=language, intent="book")
+    assert agent.stt.provider == agent.tts.provider == "Sarvam"
+    assert (agent.stt.model, str(agent.stt._opts.language)) == ("saaras:v4", code)
+    assert (agent.tts.model, str(agent.tts._opts.target_language_code)) == ("bulbul:v3", code)
+
+
+async def test_missing_sarvam_key_does_not_break_the_call(monkeypatch, caplog):
+    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+    session = _Session()
+    monkeypatch.setattr(HospitalAgent, "session", property(lambda self: session))
+    agent = HospitalAgent(HospitalCallSession(FakeGateway()))
+    await agent.select_language_and_intent(None, language="ml", intent="book")
+    assert agent.call.ctx.state == CallState.CHECK_PATIENT_STATUS and "Sarvam AI cannot be used" in caplog.text
