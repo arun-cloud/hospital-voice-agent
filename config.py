@@ -451,12 +451,12 @@ class STTLanguageConfig:
     keyterms: list[str]
 
 
-# Deepgram settings once the caller's language is known.
+# Speech-to-text once the caller's language is known: Deepgram, or Sarvam AI ("sarvam/...").
 STT_LANGUAGES: dict[Language, STTLanguageConfig] = {
     Language.ENGLISH: STTLanguageConfig("nova-3-medical", "en", STT_KEYTERMS_EN),
     Language.ARABIC: STTLanguageConfig("nova-3", "ar-SA", STT_KEYTERMS_AR),
-    Language.MALAYALAM: STTLanguageConfig("nova-3", "ml", STT_KEYTERMS_ML),
-    Language.TAMIL: STTLanguageConfig("nova-3", "ta", STT_KEYTERMS_TA),
+    Language.MALAYALAM: STTLanguageConfig("sarvam/saaras:v4", "ml-IN", STT_KEYTERMS_ML),
+    Language.TAMIL: STTLanguageConfig("sarvam/saaras:v4", "ta-IN", STT_KEYTERMS_TA),
 }
 
 
@@ -518,16 +518,17 @@ TTS_VOICES: dict[Language, TTSVoiceConfig] = {
         language="ar",
         speed=1.0,
     ),
-    # Malayalam and Tamil: Cartesia (needs CARTESIA_API_KEY).
+    # Malayalam and Tamil: Sarvam AI (needs SARVAM_API_KEY). Its newer bulbul:v4-flash has no
+    # Malayalam voice, so both use v3, where every voice speaks both languages.
     Language.MALAYALAM: TTSVoiceConfig(
-        model="cartesia/sonic-3.6",
-        voice_id=_optional_env("CARTESIA_VOICE_ID_ML", "b426013c-002b-4e89-8874-8cd20b68373a"),
-        language="ml",
+        model="sarvam/bulbul:v3",
+        voice_id=_optional_env("SARVAM_VOICE_ML", "priya"),
+        language="ml-IN",
     ),
     Language.TAMIL: TTSVoiceConfig(
-        model="cartesia/sonic-3.6",
-        voice_id=_optional_env("CARTESIA_VOICE_ID_TA", "19f28c21-ae34-499f-b64a-f7b09cd9b516"),
-        language="ta",
+        model="sarvam/bulbul:v3",
+        voice_id=_optional_env("SARVAM_VOICE_TA", "priya"),
+        language="ta-IN",
     ),
 }
 

@@ -55,7 +55,7 @@ from livekit.agents import (
     llm,
     utils,
 )
-from livekit.plugins import cartesia, deepgram, fishaudio, noise_cancellation, openai as lk_openai, silero
+from livekit.plugins import deepgram, fishaudio, noise_cancellation, openai as lk_openai, sarvam, silero
 
 from config import (
     BILINGUAL_GREETING,
@@ -75,6 +75,7 @@ from config import (
     VAD_SETTINGS,
     CallState,
     Language,
+    STTLanguageConfig,
     TTSVoiceConfig,
 )
 from escalation import EscalationEngine
@@ -220,26 +221,28 @@ class HospitalAgent(Agent):
             session = self.session
         except RuntimeError:  # not attached to a running session (tests)
             return
-        stt = session.stt
-        if isinstance(stt, deepgram.STT):
-            cfg = STT_LANGUAGES[language]
-            stt.update_options(model=cfg.model, language=cfg.language, keyterm=cfg.keyterms)
-        voice = TTS_VOICES[language]
-        tts = session.tts
-        if voice.model.startswith("cartesia/"):
-            self._use_cartesia(voice)
-        elif isinstance(tts, fishaudio.TTS):
-            tts.update_options(voice_id=voice.voice_id)
+        ears, voice = STT_LANGUAGES[language], TTS_VOICES[language]
+        if voice.model.startswith("sarvam/"):
+            self._use_sarvam(ears, voice)
+        else:
+            if isinstance(session.stt, deepgram.STT):
+                session.stt.update_options(model=ears.model, language=ears.language, keyterm=ears.keyterms)
+            if isinstance(session.tts, fishaudio.TTS):
+                session.tts.update_options(voice_id=voice.voice_id)
         logger.info("Session %s: language locked to %s", self.call.ctx.session_id, language.value)
 
-    def _use_cartesia(self, voice: TTSVoiceConfig) -> None:
-        """Speak with Cartesia instead of the session's Fish Audio from now on."""
+    def _use_sarvam(self, ears: STTLanguageConfig, voice: TTSVoiceConfig) -> None:
+        """Listen and speak with Sarvam AI instead of Deepgram and Fish Audio from now on."""
         try:
-            self.update_options(tts=cartesia.TTS(
-                model=voice.model.split("/", 1)[1], voice=voice.voice_id, language=voice.language))
-        except ValueError:  # no API key: the call goes on with the voice it has
-            logger.error("Session %s: CARTESIA_API_KEY is missing, so the %s voice cannot be used",
-                         self.call.ctx.session_id, voice.language)
+            stt = sarvam.STT(model=ears.model.split("/", 1)[1], language=ears.language, keyterms=ears.keyterms)
+            tts = sarvam.TTS(
+                model=voice.model.split("/", 1)[1], speaker=voice.voice_id,
+                target_language_code=voice.language, speech_sample_rate=24000)
+        except ValueError as exc:  # no API key, or a voice name Sarvam does not have
+            logger.error("Session %s: Sarvam AI cannot be used for %s: %s",
+                         self.call.ctx.session_id, voice.language, exc)
+            return
+        self.update_options(stt=stt, tts=tts)
 
     def _on_terminal(self, ctx: CallContext) -> None:
         logger.info("Session %s: terminal state %s", ctx.session_id, ctx.state.value)
