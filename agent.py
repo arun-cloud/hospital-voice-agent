@@ -67,9 +67,8 @@ from config import (
     LIMITS,
     LLM_SETTINGS,
     SLOT_SEARCH_FILLER,
-    STT_KEYTERMS_AR,
     STT_KEYTERMS_EN,
-    STT_KEYTERMS_LANGUAGES,
+    STT_KEYTERMS_GREETING,
     STT_LANGUAGES,
     SYSTEM_PROMPTS,
     TTS_VOICES,
@@ -619,8 +618,7 @@ async def entrypoint(job_ctx: JobContext) -> None:
     stt_engine = deepgram.STT(
         model="nova-3-medical" if GREETING_STT_LANGUAGE == "en" else "nova-3",
         language=GREETING_STT_LANGUAGE,
-        keyterm=STT_KEYTERMS_EN if GREETING_STT_LANGUAGE == "en" else [
-            *STT_KEYTERMS_LANGUAGES, *STT_KEYTERMS_EN, *STT_KEYTERMS_AR],
+        keyterm=STT_KEYTERMS_EN if GREETING_STT_LANGUAGE == "en" else STT_KEYTERMS_GREETING,
         interim_results=True,
     )
     llm_engine = lk_openai.LLM(model=LLM_SETTINGS.model, temperature=LLM_SETTINGS.temperature)

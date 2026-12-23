@@ -124,6 +124,12 @@ async def test_whatsapp_question_exposes_only_its_own_tool():
     assert agent.call.ctx.state == CallState.CLOSING
 
 
+async def test_greeting_keyterms_stay_under_the_deepgram_limit():
+    from config import STT_KEYTERMS_GREETING
+    # Deepgram allows 500 tokens in total. A token is at least one byte, so bytes are a safe upper limit.
+    assert sum(len(term.encode()) for term in STT_KEYTERMS_GREETING) <= 500
+
+
 class _Session:
     """The parts of a live session that a language switch touches."""
 

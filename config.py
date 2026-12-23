@@ -440,8 +440,15 @@ STT_KEYTERMS_TA: list[str] = [
     "கார்டியாலஜி", "டெர்மட்டாலஜி", "கைனகாலஜி", "ஆர்த்தோபெடிக்ஸ்", "பீடியாட்ரிக்ஸ்", "இ என் டி",
 ]
 
-# Said at the greeting by callers who name their language.
-STT_KEYTERMS_LANGUAGES: list[str] = ["Malayalam", "Tamil"]
+# For the greeting, before the language is known. Deepgram refuses the connection (HTTP 400) above
+# 500 tokens for all keyterms together, so this holds only what callers say in the first answer.
+STT_KEYTERMS_GREETING: list[str] = [
+    "Malayalam", "Tamil",
+    "appointment", "reschedule", "cancellation", "doctor", "follow-up",
+    "cardiology", "neurology", "gynecology", "ophthalmology", "orthopedics", "pediatrics", "dermatology",
+    "موعد", "إعادة جدولة", "إلغاء", "دكتور", "دكتورة", "متابعة",
+    "قسم القلب", "الأعصاب", "النساء والولادة", "العيون", "العظام", "الأطفال", "الجلدية",
+]
 
 
 @dataclass(frozen=True)
